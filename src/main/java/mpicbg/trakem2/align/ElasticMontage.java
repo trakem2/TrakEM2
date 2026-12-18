@@ -486,13 +486,18 @@ public class ElasticMontage
 			final double wMesh = ( numX - 1 ) * param.springLengthSpringMesh;
 			final double hMesh = ( numY - 1 ) * springTriangleHeightTwice;
 
+			/*
+			 * The mesh is in full-resolution tile coordinates (block matching
+			 * scales internally and returns full-resolution matches), so the
+			 * stretch limit must not be scaled by bmScale.
+			 */
 			final SpringMesh mesh = new SpringMesh(
 							numX,
 							numY,
 							wMesh,
 							hMesh,
 							param.stiffnessSpringMesh,
-							param.maxStretchSpringMesh * param.bmScale,
+							param.maxStretchSpringMesh,
 							param.dampSpringMesh );
 			meshes.add( mesh );
 			tileMeshMap.put( tile, mesh );
