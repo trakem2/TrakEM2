@@ -766,58 +766,122 @@ public class ElasticLayerAlignment
         vectorData.addAll(Utils.castCollection(ls.getZDisplayables(VectorData.class, true),
                 VectorData.class, true));
 
-		/* transfer layer transform into patch transforms and append to patches */
-		if ( propagateTransformBefore || propagateTransformAfter )
-		{
-			if ( propagateTransformBefore )
-			{
-				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( 0 ).getVA().keySet() );
-				final int firstLayerIndex = first.getParent().getLayerIndex( first.getId() );
-				for ( int i = 0; i < firstLayerIndex; ++i )
-                {
-					applyTransformToLayer( layers.get( i ), ct, filter );
-                    for (final VectorData vd : vectorData)
-                    {
-                        vd.apply(layers.get(i), infArea, ct);
-                    }
-                }
+		/*
+		 * Transfer the layer transforms into patch transforms, in parallel
+		 * across layers.  Previously layers were done one after the other, with
+		 * threads only over the patches of one layer, so stacks with one or a
+		 * few tiles per layer ran on about one core.
+		 *
+		 * Layers propagated before the range take the first mesh's transform,
+		 * those after it the last mesh's, as before.
+		 */
+		final long tApply = System.currentTimeMillis();
 
-			}
-			if ( propagateTransformAfter )
+		final ArrayList< Layer > targetLayers = new ArrayList< Layer >();
+		final ArrayList< Integer > meshOfTargetLayer = new ArrayList< Integer >();
+		if ( propagateTransformBefore )
+		{
+			final int firstLayerIndex = ls.getLayerIndex( first.getId() );
+			for ( int i = 0; i < firstLayerIndex; ++i )
 			{
-				final Layer last = layerRange.get( layerRange.size() - 1 );
-				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( meshes.size() - 1 ).getVA().keySet() );
-				final int lastLayerIndex = last.getParent().getLayerIndex( last.getId() );
-				for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
-                {
-                    applyTransformToLayer( layers.get( i ), ct, filter );
-                    for (final VectorData vd : vectorData)
-                    {
-                        vd.apply(layers.get(i), infArea, ct);
-                    }
-                }
+				targetLayers.add( layers.get( i ) );
+				meshOfTargetLayer.add( 0 );
+			}
+		}
+		if ( propagateTransformAfter )
+		{
+			final int lastLayerIndex = ls.getLayerIndex( layerRange.get( layerRange.size() - 1 ).getId() );
+			for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
+			{
+				targetLayers.add( layers.get( i ) );
+				meshOfTargetLayer.add( meshes.size() - 1 );
 			}
 		}
 		for ( int l = 0; l < layerRange.size(); ++l )
 		{
-			IJ.showStatus( "Applying transformation to patches ..." );
-			IJ.showProgress( 0, layerRange.size() );
+			targetLayers.add( layerRange.get( l ) );
+			meshOfTargetLayer.add( l );
+		}
 
-			final Layer layer = layerRange.get( l );
-			final CoordinateTransform ct = makeLayerTransform( param, meshes.get( l ).getVA().keySet() );
-			applyTransformToLayer( layer, ct, filter );
-            for (final VectorData vd : vectorData)
-            {
-                vd.apply(layer, infArea, ct);
-            }
-
-			if ( Thread.interrupted() )
+		final CoordinateTransform[] meshTransforms = new CoordinateTransform[ meshes.size() ];
+		final ExecutorService applyService = ExecutorProvider.getExecutorService( 1 );
+		try
+		{
+			/* fit one TPS or MLS transform per mesh */
+			final ArrayList< Future< ? > > fits = new ArrayList< Future< ? > >( meshes.size() );
+			for ( int m = 0; m < meshes.size(); ++m )
 			{
-				Utils.log( "Interrupted during applying transformations to patches.  No all patches have been updated.  Re-generate mipmaps manually." );
+				final int mi = m;
+				fits.add( applyService.submit( new Callable< Void >()
+				{
+					@Override
+					public Void call() throws Exception
+					{
+						meshTransforms[ mi ] = makeLayerTransform( param, meshes.get( mi ).getVA().keySet() );
+						return null;
+					}
+				} ) );
+			}
+			for ( final Future< ? > fit : fits )
+				fit.get();
+
+			/* append it to every patch of every target layer, one task per patch */
+			final ArrayList< Future< ? > > applies = new ArrayList< Future< ? > >();
+			for ( int k = 0; k < targetLayers.size(); ++k )
+			{
+				final CoordinateTransform ct = meshTransforms[ meshOfTargetLayer.get( k ) ];
+				for ( final Patch patch : AlignmentUtils.filterPatches( targetLayers.get( k ), filter ) )
+				{
+					applies.add( applyService.submit( new Runnable()
+					{
+						@Override
+						public void run()
+						{
+							try
+							{
+								mpicbg.trakem2.align.Util.applyLayerTransformToPatch( patch, ct.copy() );
+							}
+							catch ( final Exception e )
+							{
+								/* as before: report and carry on with the other patches */
+								e.printStackTrace();
+							}
+						}
+					} ) );
+				}
 			}
 
-			IJ.showProgress( l + 1, layerRange.size() );
+			IJ.showStatus( "Applying transformation to patches ..." );
+			for ( int i = 0; i < applies.size(); ++i )
+			{
+				applies.get( i ).get();
+				IJ.showProgress( i + 1, applies.size() );
+			}
 		}
+		catch ( final InterruptedException e )
+		{
+			Utils.log( "Interrupted during applying transformations to patches.  Not all patches have been updated.  Re-generate mipmaps manually." );
+			Thread.currentThread().interrupt();
+			return;
+		}
+		finally
+		{
+			applyService.shutdownNow();
+		}
+
+		/*
+		 * Vector data stays serial and runs after the patches: objects such as
+		 * AreaTrees span layers and must not be transformed from two threads
+		 * at once.  Same layer order as before.
+		 */
+		for ( int k = 0; k < targetLayers.size(); ++k )
+		{
+			final CoordinateTransform ct = meshTransforms[ meshOfTargetLayer.get( k ) ];
+			for ( final VectorData vd : vectorData )
+				vd.apply( targetLayers.get( k ), infArea, ct );
+		}
+
+		Utils.log( "Applying transformations to " + targetLayers.size() + " layers took " + ( System.currentTimeMillis() - tApply ) + " ms" );
 
 		/* update patch mipmaps */
 		final int firstLayerIndex;
