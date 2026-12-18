@@ -29,6 +29,7 @@ import java.awt.Rectangle;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.Callable;
 
@@ -164,7 +165,7 @@ public class BlockMatchPairCallable implements
 
             if ( param.useLocalSmoothnessFilter )
             {
-                localSmoothnessFilterModel.localSmoothnessFilter( pm12, pm12, localRegionSigma,
+                localSmoothnessFilter( localSmoothnessFilterModel, pm12, localRegionSigma,
                         maxLocalEpsilon, param.maxLocalTrust );
             }
         }
@@ -196,7 +197,7 @@ public class BlockMatchPairCallable implements
 
             if ( param.useLocalSmoothnessFilter )
             {
-                localSmoothnessFilterModel.localSmoothnessFilter( pm21, pm21, localRegionSigma, maxLocalEpsilon, param.maxLocalTrust );
+                localSmoothnessFilter( localSmoothnessFilterModel, pm21, localRegionSigma, maxLocalEpsilon, param.maxLocalTrust );
             }
         }
 
@@ -206,6 +207,52 @@ public class BlockMatchPairCallable implements
         return new BlockMatchResults(v1, v2, pm12, pm21, layer1Fixed, layer2Fixed, pair);
     }
     
+    /**
+     * Run {@link AbstractModel#localSmoothnessFilter} on {@code matches} without
+     * touching the shared mesh vertices, and keep the matches that pass.
+     *
+     * <p>The source point of every match is a {@link mpicbg.models.Vertex} of a
+     * spring mesh, and the same vertex is the source point in every pair that
+     * involves that layer (i,i+1), (i,i+2), (i-1,i), ...  Those pairs are
+     * block-matched in parallel.  The filter writes world coordinates into the
+     * source points ({@code PointMatch.apply}) and reads them back to measure
+     * residuals, so on the shared vertices one pair could read coordinates
+     * another pair had just written, and which matches were rejected changed
+     * from run to run.</p>
+     *
+     * <p>Here the filter runs on matches whose source points are private
+     * copies; the target points already belong to this pair alone.  Only the
+     * decision is taken over: {@code matches} is reduced to the originals
+     * whose copies survived, so the springs built later still attach to the
+     * real mesh vertices.</p>
+     */
+    private static void localSmoothnessFilter(
+            final AbstractModel< ? > model,
+            final List< PointMatch > matches,
+            final double sigma,
+            final double maxEpsilon,
+            final double maxTrust )
+    {
+        final ArrayList< PointMatch > copies = new ArrayList< PointMatch >( matches.size() );
+        final IdentityHashMap< PointMatch, PointMatch > originals = new IdentityHashMap< PointMatch, PointMatch >();
+        for ( final PointMatch match : matches )
+        {
+            final Point p1 = match.getP1();
+            final PointMatch copy = new PointMatch(
+                    new Point( p1.getL().clone(), p1.getW().clone() ),
+                    match.getP2(),
+                    match.getWeights() );
+            copies.add( copy );
+            originals.put( copy, match );
+        }
+
+        model.localSmoothnessFilter( copies, copies, sigma, maxEpsilon, maxTrust );
+
+        matches.clear();
+        for ( final PointMatch copy : copies )
+            matches.add( originals.get( copy ) );
+    }
+
     /**
      *     	
      * Use different methods depending on the dimensions of the target image and the availability of mipmaps.
