@@ -1162,8 +1162,9 @@ J:          for ( int j = i + 1; j < range; )
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref - firstIn >= 0 )
-			fixedLayers.add( layerRange.get( ref - firstIn ) );
+		/* layerRange is ascending, so index from the smaller end, not from firstIn */
+		if ( ref >= first && ref <= last )
+			fixedLayers.add( layerRange.get( ref - first ) );
 
 		Utils.log( layerRange.size() + "" );
 
@@ -1227,9 +1228,9 @@ J:          for ( int j = i + 1; j < range; )
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref1 - first >= 0 )
+		if ( ref1 >= first && ref1 <= last )
 			fixedLayers.add( layerRange.get( ref1 - first ) );
-		if ( ref2 - first >= 0 )
+		if ( ref2 >= first && ref2 <= last )
 			fixedLayers.add( layerRange.get( ref2 - first ) );
 
 		Utils.log( layerRange.size() + "" );
