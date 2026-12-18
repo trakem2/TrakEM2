@@ -694,14 +694,14 @@ public class ElasticLayerAlignment
 		{
 			if ( propagateTransformBefore )
 			{
-				final ThinPlateSplineTransform tps = makeTPS( meshes.get( 0 ).getVA().keySet() );
+				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( 0 ).getVA().keySet() );
 				final int firstLayerIndex = first.getParent().getLayerIndex( first.getId() );
 				for ( int i = 0; i < firstLayerIndex; ++i )
                 {
-					applyTransformToLayer( layers.get( i ), tps, filter );
+					applyTransformToLayer( layers.get( i ), ct, filter );
                     for (final VectorData vd : vectorData)
                     {
-                        vd.apply(layers.get(i), infArea, tps);
+                        vd.apply(layers.get(i), infArea, ct);
                     }
                 }
 
@@ -709,14 +709,7 @@ public class ElasticLayerAlignment
 			if ( propagateTransformAfter )
 			{
 				final Layer last = layerRange.get( layerRange.size() - 1 );
-				final CoordinateTransform ct;
-				if ( param.useTps )
-					ct = makeTPS( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-				else {
-					final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
-					mls.setMatches( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-					ct = mls;
-				}
+				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( meshes.size() - 1 ).getVA().keySet() );
 				final int lastLayerIndex = last.getParent().getLayerIndex( last.getId() );
 				for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
                 {
@@ -734,11 +727,11 @@ public class ElasticLayerAlignment
 			IJ.showProgress( 0, layerRange.size() );
 
 			final Layer layer = layerRange.get( l );
-			final ThinPlateSplineTransform tps = makeTPS( meshes.get( l ).getVA().keySet() );
-			applyTransformToLayer( layer, tps, filter );
+			final CoordinateTransform ct = makeLayerTransform( param, meshes.get( l ).getVA().keySet() );
+			applyTransformToLayer( layer, ct, filter );
             for (final VectorData vd : vectorData)
             {
-                vd.apply(layer, infArea, tps);
+                vd.apply(layer, infArea, ct);
             }
 
 			if ( Thread.interrupted() )
@@ -778,6 +771,23 @@ public class ElasticLayerAlignment
 		}
 
 		Utils.log( "Done." );
+	}
+
+	/**
+	 * Build the transform that is applied to a layer from its optimized
+	 * spring mesh: a thin plate spline or a moving least squares transform,
+	 * as chosen by {@link Param#useTps}.  Every layer, inside the aligned
+	 * range or propagated before or after it, must go through here so that
+	 * the whole stack uses one kind of transform.
+	 */
+	final static protected CoordinateTransform makeLayerTransform( final Param param, final Set< PointMatch > matches ) throws Exception
+	{
+		if ( param.useTps )
+			return makeTPS( matches );
+
+		final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
+		mls.setMatches( matches );
+		return mls;
 	}
 
 	final static protected ThinPlateSplineTransform makeTPS( final Set< PointMatch > matches ) throws Exception
