@@ -930,12 +930,13 @@ public class ElasticLayerAlignment
         }
 
         /* match and filter feature correspondences */
-        int numFailures = 0;
-
         final double pointMatchScale = param.layerScale / scale;
 
         for ( int i = 0; i < layerRange.size(); ++i )
         {
+            /* count consecutive failures for this reference layer only */
+            int numFailures = 0;
+
             final ArrayList< Thread > threads = new ArrayList< Thread >( param.maxNumThreads );
 
             final int sliceA = i;
@@ -944,8 +945,13 @@ public class ElasticLayerAlignment
 
             final String layerNameA = layerName( layerA );
 
-            for ( int j = i + 1; j < range; )
-J:            {
+            /*
+             * The label must sit on the loop itself: on the loop body,
+             * `break J` would only end the current batch of threads and the
+             * search would carry on past the gap.
+             */
+J:          for ( int j = i + 1; j < range; )
+            {
                 final int numThreads = Math.min( param.maxNumThreads, range - j );
                 final ArrayList< Triple< Integer, Integer, AbstractModel< ? > > > models =
                         new ArrayList< Triple< Integer, Integer, AbstractModel< ? > > >( numThreads );
