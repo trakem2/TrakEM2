@@ -234,6 +234,8 @@ public class ElasticMontage
 			clone.bmMinR = bmMinR;
 			clone.bmMaxCurvatureR = bmMaxCurvatureR;
 			clone.bmRodR = bmRodR;
+			clone.bmSearchRadius = bmSearchRadius;
+			clone.bmBlockRadius = bmBlockRadius;
 
 			clone.bmUseLocalSmoothnessFilter = bmUseLocalSmoothnessFilter;
 			clone.bmLocalModelIndex = bmLocalModelIndex;
