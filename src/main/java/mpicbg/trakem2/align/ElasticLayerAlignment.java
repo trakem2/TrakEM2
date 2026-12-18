@@ -679,7 +679,12 @@ public class ElasticLayerAlignment
 		for ( int i = 0; i < layerRange.size(); ++i )
 			meshes.get( i ).init( tiles.get( i ).getModel() );
 
-		/* optimize the meshes */
+		/*
+		 * Optimize the meshes.  Each iteration's phases run over the meshes in
+		 * parallel; mpicbg combines the per-mesh results in mesh order, so the
+		 * result is the same as optimizing serially.
+		 */
+		final ExecutorService meshService = ExecutorProvider.getExecutorService( 1 );
 		try
 		{
 			final long t0 = System.currentTimeMillis();
@@ -693,7 +698,8 @@ public class ElasticLayerAlignment
 						param.maxEpsilon * param.layerScale,
 						param.maxIterationsSpringMesh,
 						param.maxPlateauwidthSpringMesh,
-						param.visualize );
+						param.visualize,
+						meshService );
 			}
 			else
 			{
@@ -702,7 +708,9 @@ public class ElasticLayerAlignment
 						param.maxEpsilon * param.layerScale,
 						param.maxIterationsSpringMesh,
 						param.maxPlateauwidthSpringMesh,
-						param.visualize );
+						0.5, // the default maxStepSize of the overloads without it
+						param.visualize,
+						meshService );
 			}
 
 			Utils.log("Done optimizing spring meshes. Took " + (System.currentTimeMillis() - t0) + " ms");
@@ -713,6 +721,16 @@ public class ElasticLayerAlignment
 			Utils.log( "There were not enough data points to get the spring mesh optimizing." );
 			e.printStackTrace();
 			return;
+		}
+		catch ( final InterruptedException e )
+		{
+			Utils.log( "Spring mesh optimization interrupted.  No transformations were applied." );
+			Thread.currentThread().interrupt();
+			return;
+		}
+		finally
+		{
+			meshService.shutdownNow();
 		}
 
 		/* translate relative to bounding box */
