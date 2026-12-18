@@ -32,8 +32,10 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import ij.IJ;
@@ -66,6 +68,7 @@ import mpicbg.models.Transforms;
 import mpicbg.models.TranslationModel2D;
 import mpicbg.models.Vertex;
 import mpicbg.trakem2.align.concurrent.BlockMatchPairCallable;
+import mpicbg.trakem2.align.concurrent.BlockMatchingImageCache;
 import mpicbg.trakem2.transform.CoordinateTransform;
 import mpicbg.trakem2.transform.MovingLeastSquaresTransform2;
 import mpicbg.trakem2.transform.ThinPlateSplineTransform;
@@ -405,9 +408,6 @@ public class ElasticLayerAlignment
 			final boolean propagateTransformAfter,
 			final Filter< Patch > filter ) throws Exception
 	{
-        final ExecutorService service = ExecutorProvider.getExecutorService(1.0f);
-
-
 		/* create tiles and models for all layers */
 		final ArrayList< Tile< ? > > tiles = new ArrayList< Tile< ? > >();
 		for ( int i = 0; i < layerRange.size(); ++i )
@@ -441,7 +441,9 @@ public class ElasticLayerAlignment
 
 		if ( !param.isAligned )
 		{
+			final long tSift = System.currentTimeMillis();
 		    preAlignStack(param, project, layerRange, box, filter, pairs);
+			Utils.log( "SIFT pre-alignment took " + ( System.currentTimeMillis() - tSift ) + " ms" );
 		}
 		else
 		{
@@ -483,46 +485,99 @@ public class ElasticLayerAlignment
 
 		Utils.log( "effective block radius = " + blockRadius );
 
-        final ArrayList<Future<BlockMatchPairCallable.BlockMatchResults>> futures =
-                new ArrayList<Future<BlockMatchPairCallable.BlockMatchResults>>(pairs.size());
+		/*
+		 * Block matching, many layer pairs at once.
+		 *
+		 * Each layer is rendered and prepared once (BlockMatchingImageCache)
+		 * instead of once per pair, about 2 x maxNumNeighbors times.  Pairs run
+		 * in parallel, each searching its blocks single-threaded, so there are
+		 * no nested thread pools.  Pairs are submitted in layer order and at
+		 * most 2 x (pairs at once) are queued or running, so a layer's images
+		 * are dropped soon after its last pair and only a sliding window of
+		 * layers is held in memory.
+		 */
+		final long tBlockMatching = System.currentTimeMillis();
 
-
+		final ArrayList< Triple< Integer, Integer, AbstractModel< ? > > > pairsToMatch =
+				new ArrayList< Triple< Integer, Integer, AbstractModel< ? > > >( pairs.size() );
+		final int[] layerUses = new int[ layerRange.size() ];
 		for ( final Triple< Integer, Integer, AbstractModel< ? > > pair : pairs )
 		{
-			/* free memory */
-			project.getLoader().releaseAll();
+			if ( fixedLayers.contains( layerRange.get( pair.a ) ) && fixedLayers.contains( layerRange.get( pair.b ) ) )
+				continue;
+			pairsToMatch.add( pair );
+			++layerUses[ pair.a ];
+			++layerUses[ pair.b ];
+		}
 
-			final SpringMesh m1 = meshes.get( pair.a );
-			final SpringMesh m2 = meshes.get( pair.b );
+		final int numThreads = Math.max( 1, param.maxNumThreads );
+		final int pairsAtOnce = Math.max( 1, Math.min( numThreads, pairsToMatch.size() ) );
+		final int threadsPerPair = Math.max( 1, numThreads / pairsAtOnce );
+		/* ExecutorProvider semantics: runs (number of cores / threadsPerPair) pairs at a time */
+		final ExecutorService service = ExecutorProvider.getExecutorService( threadsPerPair );
+		final Semaphore queued = new Semaphore( 2 * pairsAtOnce );
 
+		final BlockMatchingImageCache imageCache =
+				new BlockMatchingImageCache( layerRange, filter, box, param.layerScale, layerUses );
 
-			final ArrayList< Vertex > v1 = m1.getVertices();
-			final ArrayList< Vertex > v2 = m2.getVertices();
+		/* free memory once, not before every pair: pairs now run concurrently */
+		project.getLoader().releaseAll();
 
-			final Layer layer1 = layerRange.get( pair.a );
-			final Layer layer2 = layerRange.get( pair.b );
+		final ArrayList< BlockMatchPairCallable.BlockMatchResults > blockMatchResults =
+				new ArrayList< BlockMatchPairCallable.BlockMatchResults >( pairsToMatch.size() );
+		try
+		{
+			final ArrayList< Future< BlockMatchPairCallable.BlockMatchResults > > futures =
+					new ArrayList< Future< BlockMatchPairCallable.BlockMatchResults > >( pairsToMatch.size() );
 
-			final boolean layer1Fixed = fixedLayers.contains(layer1);
-			final boolean layer2Fixed = fixedLayers.contains(layer2);
-
-
-			if ( !( layer1Fixed && layer2Fixed ) )
+			for ( final Triple< Integer, Integer, AbstractModel< ? > > pair : pairsToMatch )
 			{
-                final BlockMatchPairCallable bmpc = new BlockMatchPairCallable(
-                        pair,
-                        layerRange,
-                        layer1Fixed, layer2Fixed,
-                        filter,
-                        param,
-                        v1, v2,
-                        box);
-                futures.add(service.submit(bmpc));
-            }
-        }
+				final Layer layer1 = layerRange.get( pair.a );
+				final Layer layer2 = layerRange.get( pair.b );
 
-        for (final Future<BlockMatchPairCallable.BlockMatchResults> future : futures)
+				final BlockMatchPairCallable bmpc = new BlockMatchPairCallable(
+						pair,
+						layerRange,
+						fixedLayers.contains( layer1 ), fixedLayers.contains( layer2 ),
+						filter,
+						param,
+						meshes.get( pair.a ).getVertices(), meshes.get( pair.b ).getVertices(),
+						box,
+						imageCache,
+						threadsPerPair );
+
+				queued.acquire();
+				futures.add( service.submit( new Callable< BlockMatchPairCallable.BlockMatchResults >()
+				{
+					@Override
+					public BlockMatchPairCallable.BlockMatchResults call() throws Exception
+					{
+						try
+						{
+							return bmpc.call();
+						}
+						finally
+						{
+							queued.release();
+						}
+					}
+				} ) );
+			}
+
+			for ( final Future< BlockMatchPairCallable.BlockMatchResults > future : futures )
+				blockMatchResults.add( future.get() );
+		}
+		finally
+		{
+			/* also interrupts running pairs if one failed or we were interrupted */
+			service.shutdownNow();
+		}
+
+		Utils.log( "Block matching " + pairsToMatch.size() + " layer pairs (" + pairsAtOnce + " at once) took " +
+				( System.currentTimeMillis() - tBlockMatching ) + " ms" );
+
+        for (final BlockMatchPairCallable.BlockMatchResults results : blockMatchResults)
         {
-            final BlockMatchPairCallable.BlockMatchResults results = future.get();
             final Collection<PointMatch> pm12 = results.pm12, pm21 = results.pm21;
             final Triple<Integer, Integer, AbstractModel<?>> pair = results.pair;
             final Tile< ? > t1 = tiles.get( pair.a );
