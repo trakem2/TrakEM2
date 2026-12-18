@@ -612,11 +612,15 @@ public class ElasticLayerAlignment
 
         }
 
-        /* pre-align by optimizing a piecewise linear model */
+        /*
+         * Pre-align by optimizing one approximate (translation ... homography)
+         * model per layer.  This is the "Approximate Optimizer" of the dialog,
+         * so it takes that section's iteration limits, not the spring mesh's.
+         */
 		initMeshes.optimize(
 				param.maxEpsilon * param.layerScale,
-				param.maxIterationsSpringMesh,
-				param.maxPlateauwidthSpringMesh );
+				param.maxIterationsOptimize,
+				param.maxPlateauwidthOptimize );
 		for ( int i = 0; i < layerRange.size(); ++i )
 			meshes.get( i ).init( tiles.get( i ).getModel() );
 
