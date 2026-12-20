@@ -1403,6 +1403,10 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 		setLayer(new_layer, false);
 	}
 
+	/** The layer shown before a pending GUI update of setLayer, or null if none is pending. */
+	private Layer gui_update_from = null;
+	private final Object gui_update_lock = new Object();
+
 	private synchronized void setLayer(final Layer new_layer, final boolean bypass_checks) {
 		if (!bypass_checks) {
 			if (null == new_layer || new_layer == this.layer || new_layer.getParent() != this.layer.getParent()) return;
@@ -1438,8 +1442,25 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 		}
 		if (-1 != sel_next && sel.size() > 0) select(sel.get(sel_next), true);
 
+		// Coalesce the GUI updates below. When browsing quickly (key repeat, scroll wheel)
+		// setLayer is called faster than the event thread can update tabs, trees, title,
+		// navigator and canvas, and one update per layer piled up there, for layers that
+		// were no longer shown. Now at most one update is pending: it starts from the
+		// layer shown before the first change and shows whichever layer is current when it runs.
+		synchronized (gui_update_lock) {
+			if (null != gui_update_from) return; // the pending update will show this.layer
+			gui_update_from = current_layer;
+		}
+
 		Utils.invokeLater(new Runnable() { @Override
         public void run() {
+			// Same names as in the enclosing method, so the code below is unchanged:
+			final Layer current_layer, new_layer;
+			synchronized (gui_update_lock) {
+				current_layer = gui_update_from;
+				new_layer = Display.this.layer;
+				gui_update_from = null;
+			}
 			translateLayerColors(current_layer, new_layer);
 			if (tabs.getSelectedComponent() == scroll_layers) {
 				scrollToShow(scroll_layers, layer_panels.get(new_layer));
