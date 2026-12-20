@@ -823,7 +823,10 @@ public class Project extends DBObject {
 	}
 
 	public void setTitle(String title) {
-		if (null == title) return;
+		/* Setting the same title again is not a change: it must not flag the
+		 * project as having unsaved changes. Every save ends by setting the
+		 * title to the XML file name, which is usually the current title. */
+		if (null == title || title.equals(this.title)) return;
 		this.title = title;
 		ControlWindow.updateTitle(this);
 		loader.updateInDatabase(this, "title");
