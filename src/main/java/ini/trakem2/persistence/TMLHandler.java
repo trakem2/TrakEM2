@@ -543,7 +543,7 @@ public class TMLHandler extends DefaultHandler {
 				}
 				reca = null;
 			}
-		} else if (orig_qualified_name.equals("ict_transform_list")) {
+		} else if (orig_qualified_name.equals("ict_transform_list") || orig_qualified_name.equals("iict_transform_list")) {
 			ct_list_stack.remove( ct_list_stack.size() - 1 );
 		} else if (orig_qualified_name.equals("t2_patch")) {
 			if (last_patch_filters.size() > 0) {
