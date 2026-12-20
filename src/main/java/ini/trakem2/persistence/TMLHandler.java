@@ -68,8 +68,11 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.regex.Pattern;
 
 import mpicbg.models.TransformList;
@@ -115,8 +118,10 @@ public class TMLHandler extends DefaultHandler {
 	private Dissector last_dissector = null;
 	private Stack last_stack = null;
 	private Patch last_patch = null;
-	private CoordinateTransform last_ct = null;
-	private InvertibleCoordinateTransform last_ict = null;
+	/** Transform of the current t2_patch, built and written later (see submitCoordinateTransform) */
+	private CTSpec last_ct = null;
+	/** Transform of the current t2_stack, built when the element closes */
+	private CTSpec last_ict = null;
 	private final ArrayList<IFilter> last_patch_filters = new ArrayList<IFilter>(); 
 	private Treeline last_treeline = null;
 	private AreaTree last_areatree = null;
@@ -132,7 +137,11 @@ public class TMLHandler extends DefaultHandler {
 	private StringBuilder last_treeline_data = null;
 	private Displayable last_displayable = null;
 	private StringBuilder last_annotation = null;
-	final private ArrayList< TransformList< Object > > ct_list_stack = new ArrayList< TransformList< Object > >();
+	final private ArrayList< CTSpec > ct_list_stack = new ArrayList< CTSpec >();
+	/* Parallel building and writing of patch coordinate transforms, see submitCoordinateTransform */
+	private ThreadPoolExecutor ct_exec = null;
+	private Semaphore ct_pending = null;
+	final private ArrayList< Future< ? > > ct_futures = new ArrayList< Future< ? > >();
 	private boolean open_displays = true;
 	final private LinkedList<Runnable> legacy = new LinkedList<Runnable>();
 
@@ -212,6 +221,7 @@ public class TMLHandler extends DefaultHandler {
 	 */
 	public Object[] getProjectData(final boolean open_displays) {
 		if (null == project) return null;
+		finishCoordinateTransforms(); // normally already done in endDocument()
 		this.open_displays = open_displays;
 		// 1 - Reconstruct links using ht_links
 		// Links exist between Displayable objects.
@@ -550,7 +560,7 @@ public class TMLHandler extends DefaultHandler {
 				last_patch.setFilters(last_patch_filters.toArray(new IFilter[last_patch_filters.size()]));
 			}
 			if (null != last_ct) {
-				last_patch.setCoordinateTransformSilently(last_ct);
+				submitCoordinateTransform(last_patch, last_ct);
 				last_ct = null;
 			} else if (!last_patch.checkCoordinateTransformFile()) {
 				Utils.log("ERROR: could not find a file for the coordinate transform #" + last_patch.getCoordinateTransformId() + " of Patch #" + last_patch.getId());
@@ -594,7 +604,11 @@ public class TMLHandler extends DefaultHandler {
 			last_displayable = null;
 		} else if (orig_qualified_name.equals( "t2_stack" )) {
 			if (null != last_ict) {
-				last_stack.setInvertibleCoordinateTransformSilently(last_ict);
+				try {
+					last_stack.setInvertibleCoordinateTransformSilently((InvertibleCoordinateTransform) last_ict.build());
+				} catch (final Exception e) {
+					IJError.print(e);
+				}
 				last_ict = null;
 			}
 			last_stack = null;
@@ -624,6 +638,11 @@ public class TMLHandler extends DefaultHandler {
 
 	public void fatalError(SAXParseException e) {
 		Utils.log("Fatal error: column=" + e.getColumnNumber() + " line=" + e.getLineNumber());
+		// parsing stops: endDocument() won't run, so stop the transform workers here
+		if (null != ct_exec) {
+			ct_exec.shutdownNow();
+			ct_exec = null;
+		}
 	}
 	public void skippedEntity(String name) {
 		Utils.log("SAX Parser has skipped: " + name);
@@ -1012,70 +1031,184 @@ public class TMLHandler extends DefaultHandler {
 		}
 	}
 
+	/**
+	 * Record an ict_transform, iict_transform, ict_transform_list or
+	 * iict_transform_list element.  The transform itself is built later from
+	 * the record ({@link CTSpec#build()}): for patches on worker threads, see
+	 * {@link #submitCoordinateTransform(Patch, CTSpec)}.
+	 */
 	final private void makeCoordinateTransform( String type, final HashMap<String,String> ht_attributes )
 	{
+		type = type.toLowerCase();
+		final boolean invertible = type.startsWith( "iict_" );
+		final boolean list = type.endsWith( "_list" );
+		if ( !( type.equals( "ict_transform" ) || type.equals( "iict_transform" )
+				|| type.equals( "ict_transform_list" ) || type.equals( "iict_transform_list" ) ) )
+			return;
+
+		final CTSpec spec = new CTSpec( invertible, list, ht_attributes.get( "class" ), ht_attributes.get( "data" ) );
+
+		if ( ct_list_stack.isEmpty() )
+		{
+			if ( last_patch != null )
+				last_ct = spec;
+			else if ( invertible && last_stack != null )
+				last_ict = spec;
+		}
+		else
+			ct_list_stack.get( ct_list_stack.size() - 1 ).children.add( spec );
+
+		if ( list )
+			ct_list_stack.add( spec );
+	}
+
+	/**
+	 * What the XML says about one coordinate transform: its class and data,
+	 * or, for a list, its children.  Parsing the data and writing the
+	 * transform to its file is most of the time spent loading a project with
+	 * many non-linear transforms, so the SAX thread only records it here.
+	 */
+	static private final class CTSpec
+	{
+		final boolean invertible, list;
+		final String className, data;
+		final ArrayList< CTSpec > children = new ArrayList< CTSpec >();
+
+		CTSpec( final boolean invertible, final boolean list, final String className, final String data )
+		{
+			this.invertible = invertible;
+			this.list = list;
+			this.className = className;
+			this.data = data;
+		}
+
+		/**
+		 * Build the transform.  A child that fails is reported and left out of
+		 * its list, as when transforms were built while parsing.
+		 */
+		@SuppressWarnings( { "unchecked", "rawtypes" } )
+		Object build() throws Exception
+		{
+			if ( list )
+			{
+				final TransformList ctl = invertible
+						? new InvertibleCoordinateTransformList< InvertibleCoordinateTransform >()
+						: new CoordinateTransformList< CoordinateTransform >();
+				for ( final CTSpec child : children )
+				{
+					try
+					{
+						ctl.add( child.build() );
+					}
+					catch ( final Exception e ) { IJError.print( e ); }
+				}
+				return ctl;
+			}
+			if ( invertible )
+			{
+				final InvertibleCoordinateTransform ict = ( InvertibleCoordinateTransform )Class.forName( className ).newInstance();
+				ict.init( data );
+				return ict;
+			}
+			final CoordinateTransform ct = ( CoordinateTransform )Class.forName( className ).newInstance();
+			ct.init( data );
+			return ct;
+		}
+	}
+
+	/**
+	 * Build the coordinate transform of {@code patch} and write it to the
+	 * patch's transform file.
+	 *
+	 * <p>Patches with a ct_id (current XML) are done on worker threads while
+	 * the SAX thread continues parsing: each one only touches its own patch
+	 * and its own file, and {@link Patch#setCoordinateTransformSilently} is
+	 * synchronized on the patch.  At most a few tasks per thread are pending,
+	 * which bounds the memory held by their data strings.  Patches without a
+	 * ct_id (old XML) get a new id from the loader, so they stay on this
+	 * thread to keep ids in document order.  All tasks finish before parsing
+	 * returns: see {@link #endDocument()}.</p>
+	 */
+	private void submitCoordinateTransform( final Patch patch, final CTSpec spec )
+	{
+		final int threads = Math.max( 1, Runtime.getRuntime().availableProcessors() - 1 );
+		if ( 0 == patch.getCoordinateTransformId() || 1 == Runtime.getRuntime().availableProcessors() )
+		{
+			setCoordinateTransform( patch, spec );
+			return;
+		}
+		if ( null == ct_exec )
+		{
+			ct_exec = Utils.newFixedThreadPool( threads, "TMLHandler-coordinateTransforms", false );
+			ct_pending = new Semaphore( 4 * threads );
+		}
+		ct_pending.acquireUninterruptibly();
+		ct_futures.add( ct_exec.submit( new Runnable()
+		{
+			@Override
+			public void run()
+			{
+				try
+				{
+					setCoordinateTransform( patch, spec );
+				}
+				finally
+				{
+					ct_pending.release();
+				}
+			}
+		} ) );
+	}
+
+	static private void setCoordinateTransform( final Patch patch, final CTSpec spec )
+	{
+		final CoordinateTransform ct;
 		try
 		{
-			type = type.toLowerCase();
-			
-			if ( type.equals( "ict_transform" ) )
+			ct = ( CoordinateTransform )spec.build();
+		}
+		catch ( final Exception e )
+		{
+			/* as before: no transform from the XML, so check for the file */
+			IJError.print( e );
+			if ( !patch.checkCoordinateTransformFile() )
+				Utils.log( "ERROR: could not find a file for the coordinate transform #" + patch.getCoordinateTransformId() + " of Patch #" + patch.getId() );
+			return;
+		}
+		patch.setCoordinateTransformSilently( ct );
+	}
+
+	/** Wait until every coordinate transform has been built and written. */
+	private void finishCoordinateTransforms()
+	{
+		if ( null == ct_exec )
+			return;
+		for ( final Future< ? > f : ct_futures )
+		{
+			try
 			{
-				final CoordinateTransform ct = ( CoordinateTransform )Class.forName( ht_attributes.get( "class" ) ).newInstance();
-				ct.init( ht_attributes.get( "data" ) );
-				if ( ct_list_stack.isEmpty() )
-				{
-					if ( last_patch != null )
-						last_ct = ct;
-				}
-				else
-				{
-					ct_list_stack.get( ct_list_stack.size() - 1 ).add( ct );
-				}
+				f.get();
 			}
-			else if ( type.equals( "iict_transform" ) )
+			catch ( final InterruptedException e )
 			{
-				final InvertibleCoordinateTransform ict = ( InvertibleCoordinateTransform )Class.forName( ht_attributes.get( "class" ) ).newInstance();
-				ict.init( ht_attributes.get( "data" ) );
-				if ( ct_list_stack.isEmpty() )
-				{
-					if ( last_patch != null )
-						last_ct = ict;
-					else if ( last_stack != null )
-						last_ict = ict;
-				}
-				else
-				{
-					ct_list_stack.get( ct_list_stack.size() - 1 ).add( ict );
-				}
+				Thread.currentThread().interrupt();
+				break;
 			}
-			else if ( type.equals( "ict_transform_list" ) )
+			catch ( final ExecutionException e )
 			{
-				final CoordinateTransformList< CoordinateTransform > ctl = new CoordinateTransformList< CoordinateTransform >();
-				if ( ct_list_stack.isEmpty() )
-				{
-					if ( last_patch != null )
-						last_ct = ctl;
-				}
-				else
-					ct_list_stack.get( ct_list_stack.size() - 1 ).add( ctl );
-				ct_list_stack.add( ( TransformList )ctl );
-			}
-			else if ( type.equals( "iict_transform_list" ) )
-			{
-				final InvertibleCoordinateTransformList< InvertibleCoordinateTransform > ictl = new InvertibleCoordinateTransformList< InvertibleCoordinateTransform >();
-				if ( ct_list_stack.isEmpty() )
-				{
-					if ( last_patch != null )
-						last_ct = ictl;
-					else if ( last_stack != null )
-						last_ict = ictl;
-				}
-				else
-					ct_list_stack.get( ct_list_stack.size() - 1 ).add( ictl );
-				ct_list_stack.add( ( TransformList )ictl );
+				IJError.print( e.getCause() );
 			}
 		}
-		catch ( Exception e ) { IJError.print(e); }
+		ct_futures.clear();
+		ct_exec.shutdown();
+		ct_exec = null;
+	}
+
+	/** All patch coordinate transforms must exist before the project is used. */
+	@Override
+	public void endDocument()
+	{
+		finishCoordinateTransforms();
 	}
 
 	private final Node<Float> parseBranch(final String s) {
