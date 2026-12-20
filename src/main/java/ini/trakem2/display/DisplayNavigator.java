@@ -389,12 +389,13 @@ public final class DisplayNavigator extends JPanel implements MouseListener, Mou
 		}
 		int new_x = srcRect.x + (int)((x_d - x_p) / scale);
 		int new_y = srcRect.y + (int)((y_d - y_p) / scale);
-		if (new_x < 0) new_x = 0;
-		if (new_y < 0) new_y = 0;
 		int slw = (int)(this.scale * display.getLayer().getLayerWidth());
 		int slh = (int)(this.scale * display.getLayer().getLayerHeight());
+		// far edges first, then 0: never negative, even when srcRect is larger than the layer
 		if (new_x + srcRect.width > (int)(slw / scale)) new_x = (int)(slw / scale - srcRect.width);
 		if (new_y + srcRect.height > (int)(slh / scale)) new_y = (int)(slh / scale - srcRect.height);
+		if (new_x < 0) new_x = 0;
+		if (new_y < 0) new_y = 0;
 		if (new_x_old == new_x && new_y_old == new_y) {
 			// avoid repaints
 			return;

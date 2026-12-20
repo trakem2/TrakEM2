@@ -356,6 +356,8 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 		this.imageWidth = (int)Math.ceil(width);
 		this.imageHeight = (int)Math.ceil(height);
 		((FakeImagePlus)imp).setDimensions(imageWidth, imageHeight);
+		// The layer may have shrunk (e.g. LayerSet autoresize): keep the srcRect within it.
+		clampToLayer(srcRect);
 	}
 
 	/** Overriding to disable it. */
@@ -1194,6 +1196,19 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 			// shrink
 			srcRect.height = (int) Math.ceil(new_height / mag);
 		}
+		// Fix any srcRect left outside the layer: the shrink branches above keep x,y as they are.
+		clampToLayer(srcRect);
+	}
+
+	/** Shift @param r so that it does not extend past the right or bottom edges of the layer,
+	 *  nor past its top-left corner. The order matters: when @param r is wider or taller than
+	 *  the layer, clamping to the far edge first would give a negative x or y, which paints the
+	 *  layer away from the canvas' top-left with a black band above or to its left. */
+	private final void clampToLayer(final Rectangle r) {
+		if (r.x + r.width > imageWidth) r.x = imageWidth - r.width;
+		if (r.y + r.height > imageHeight) r.y = imageHeight - r.height;
+		if (r.x < 0) r.x = 0;
+		if (r.y < 0) r.y = 0;
 	}
 
 	private void zoomIn2(int x, int y) {
@@ -1265,14 +1280,7 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 			x = offScreenX(x);
 			y = offScreenY(y);
 			final Rectangle r = new Rectangle(x - w / 2, y - h / 2, w, h);
-			if (r.x < 0)
-				r.x = 0;
-			if (r.y < 0)
-				r.y = 0;
-			if (r.x + w > imageWidth)
-				r.x = imageWidth - w;
-			if (r.y + h > imageHeight)
-				r.y = imageHeight - h;
+			clampToLayer(r);
 			srcRect = r;
 		} else {
 			// Shrink srcRect, but NOT the dstWidth,dstHeight of the canvas, which remain the same:
@@ -2901,10 +2909,11 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 		final int oy = ySrcStart + (int)(sy/magnification);
 		int newx = xSrcStart + (xMouseStart-ox);
 		int newy = ySrcStart + (yMouseStart-oy);
-		if (newx<0) newx = 0;
-		if (newy<0) newy = 0;
+		// far edges first, then 0: never negative, even when srcRect is larger than the layer (see clampToLayer)
 		if ((newx+srcRect.width)>imageWidth) newx = imageWidth-srcRect.width;
 		if ((newy+srcRect.height)>imageHeight) newy = imageHeight-srcRect.height;
+		if (newx<0) newx = 0;
+		if (newy<0) newy = 0;
 		srcRect.x = newx;
 		srcRect.y = newy;
 		display.getMode().srcRectUpdated(srcRect, magnification);
