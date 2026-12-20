@@ -29,6 +29,7 @@ import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Composite;
+import java.awt.Container;
 import java.awt.Cursor;
 import java.awt.Event;
 import java.awt.Graphics;
@@ -70,6 +71,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+
+import javax.swing.SwingUtilities;
 
 import org.jogamp.vecmath.Point2f;
 import org.jogamp.vecmath.Vector2f;
@@ -348,7 +351,25 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 		this.srcRect = (Rectangle)srcRect.clone(); // just in case
 		super.setDrawingSize((int)Math.ceil(srcRect.width * mag), (int)Math.ceil(srcRect.height * mag));
 		setMagnification(mag);
-		//no longer needed//display.pack(); // TODO should be run via invokeLater ... need to check many potential locks of invokeLater calling each other.
+		relayout();
+	}
+
+	/** ImageCanvas.setDrawingSize resizes the canvas with setSize, bypassing the Display's layout:
+	 *  the canvas stays larger or smaller than its cell until the next window resize.
+	 *  Re-run the layout so that the canvas fills its cell again; canvas_size_listener then
+	 *  refits the srcRect to it (adjustDimensions) and repaints.
+	 *  Before the frame is shown there is nothing to do: its pack() lays out the canvas
+	 *  at the size set above, which is the canvas' preferred size. */
+	private void relayout() {
+		SwingUtilities.invokeLater(new Runnable() {
+			@Override
+			public void run() {
+				final Container parent = getParent();
+				if (null == parent || !isShowing()) return;
+				parent.invalidate();
+				parent.validate();
+			}
+		});
 	}
 
 	/** Does not repaint. */
@@ -356,6 +377,8 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 		this.imageWidth = (int)Math.ceil(width);
 		this.imageHeight = (int)Math.ceil(height);
 		((FakeImagePlus)imp).setDimensions(imageWidth, imageHeight);
+		// The layer may have shrunk (e.g. LayerSet autoresize): keep the srcRect within it.
+		clampToLayer(srcRect);
 	}
 
 	/** Overriding to disable it. */
@@ -1148,6 +1171,7 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 	public void setDrawingSize(final int new_width, final int new_height) {
 		adjustSrcRect(new_width, new_height);
 		super.setDrawingSize(new_width, new_height);
+		relayout();
 	}
 
 	/** Adjust srcRect and internal variables to the canvas' bounds. */
@@ -1194,6 +1218,19 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 			// shrink
 			srcRect.height = (int) Math.ceil(new_height / mag);
 		}
+		// Fix any srcRect left outside the layer: the shrink branches above keep x,y as they are.
+		clampToLayer(srcRect);
+	}
+
+	/** Shift @param r so that it does not extend past the right or bottom edges of the layer,
+	 *  nor past its top-left corner. The order matters: when @param r is wider or taller than
+	 *  the layer, clamping to the far edge first would give a negative x or y, which paints the
+	 *  layer away from the canvas' top-left with a black band above or to its left. */
+	private final void clampToLayer(final Rectangle r) {
+		if (r.x + r.width > imageWidth) r.x = imageWidth - r.width;
+		if (r.y + r.height > imageHeight) r.y = imageHeight - r.height;
+		if (r.x < 0) r.x = 0;
+		if (r.y < 0) r.y = 0;
 	}
 
 	private void zoomIn2(int x, int y) {
@@ -1265,14 +1302,7 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 			x = offScreenX(x);
 			y = offScreenY(y);
 			final Rectangle r = new Rectangle(x - w / 2, y - h / 2, w, h);
-			if (r.x < 0)
-				r.x = 0;
-			if (r.y < 0)
-				r.y = 0;
-			if (r.x + w > imageWidth)
-				r.x = imageWidth - w;
-			if (r.y + h > imageHeight)
-				r.y = imageHeight - h;
+			clampToLayer(r);
 			srcRect = r;
 		} else {
 			// Shrink srcRect, but NOT the dstWidth,dstHeight of the canvas, which remain the same:
@@ -2901,10 +2931,11 @@ public final class DisplayCanvas extends ImageCanvas implements KeyListener/*, F
 		final int oy = ySrcStart + (int)(sy/magnification);
 		int newx = xSrcStart + (xMouseStart-ox);
 		int newy = ySrcStart + (yMouseStart-oy);
-		if (newx<0) newx = 0;
-		if (newy<0) newy = 0;
+		// far edges first, then 0: never negative, even when srcRect is larger than the layer (see clampToLayer)
 		if ((newx+srcRect.width)>imageWidth) newx = imageWidth-srcRect.width;
 		if ((newy+srcRect.height)>imageHeight) newy = imageHeight-srcRect.height;
+		if (newx<0) newx = 0;
+		if (newy<0) newy = 0;
 		srcRect.x = newx;
 		srcRect.y = newy;
 		display.getMode().srcRectUpdated(srcRect, magnification);
