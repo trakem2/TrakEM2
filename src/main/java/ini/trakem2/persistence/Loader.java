@@ -4312,8 +4312,11 @@ while (it.hasNext()) {
 	/** Disabled when on low memory condition, or when num_preloader_threads is smaller than 1. */
 	static public void preload(final Collection<Patch> patches, final double mag, final boolean repaint) {
 		if (low_memory_conditions || num_preloader_threads < 1) return;
+		// NB: an 'else return;' here, added in 2010 together with limiting the number
+		// of preloader threads, made this method return whenever the preloader existed,
+		// which it does from ControlWindow's start: the canvas's preloading of the
+		// patches it is about to paint never ran.
 		if (null == preloader) setupPreloader(null);
-		else return;
 		synchronized (preloads) {
 			for (final FutureTask< MipMapImage > fu : preloads) fu.cancel(false);
 		}
