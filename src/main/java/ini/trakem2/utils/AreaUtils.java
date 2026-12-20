@@ -217,6 +217,18 @@ public final class AreaUtils {
 			// Read from list, modify and put into verts
 			// and don't modify it if the verts already has it (it's just coincident)
 
+			// Vertices with a fractional z lie between two sections, on an edge that joins a
+			// voxel inside the AreaList to one outside it, just off the outside voxel.
+			// Move them onto the plane of the upper of the two sections, the boundary between
+			// the two layers. Otherwise every bottom cap was placed near the start of the layer
+			// *below* the part: one layer too low under the first layer, and filling most of
+			// an empty layer between two parts, which then nearly touched. Top caps end exactly
+			// at the end of their last layer instead of just short of it.
+			for (final Point3f p : list) {
+				final float z = (float)Math.floor(p.z);
+				if (p.z != z) p.z = z + 1;
+			}
+
 			final Point3f[] verts = new Point3f[list.size()];
 
 			//Utils.log("number of verts: " + verts.length + " mod 3: " + (verts.length % 3));

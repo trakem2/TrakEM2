@@ -27,6 +27,7 @@ import java.awt.Shape;
 import java.awt.geom.Area;
 import java.awt.geom.PathIterator;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 
@@ -158,10 +159,12 @@ public final class MCCube {
 		for(int index = 0; index < 5; index++){
 			// if there's a triangle
 			if (faces[offset] != -1) {
-				// pick up vertexes of the current triangle
+				// pick up vertexes of the current triangle, in reverse order: the table
+				// winds triangles towards the inside (where intensity > threshold), and STL
+				// and OBJ exporters derive outward facet normals from the winding.
 				list.add(new Point3f(this.e[faces[offset+0]]));
-				list.add(new Point3f(this.e[faces[offset+1]]));
 				list.add(new Point3f(this.e[faces[offset+2]]));
+				list.add(new Point3f(this.e[faces[offset+1]]));
 			}
 			offset += 3;
 		}
@@ -261,14 +264,16 @@ public final class MCCube {
 			}
 		}
 		// Fuse Area instances for previous and next sections
+		// The cubes at z span sections z and z+1, so an empty section must be scanned
+		// too when a neighbouring section is not empty: skipping it left out the
+		// bottom of every part of an AreaList that follows an empty section (a hole).
 		final Area[] scanAreas = new Area[sectionAreas.length];
 		for (int i=0; i<sectionAreas.length; i++) {
-			if (null == sectionAreas[i]) continue;
-			final Area a = new Area(sectionAreas[i]);
-			if (i-1 < 0 || null == sectionAreas[i-1]) {}
-			else a.add(sectionAreas[i-1]);
-			if (i+1 > sectionAreas.length -1 || null == sectionAreas[i+1]) {}
-			else a.add(sectionAreas[i+1]);
+			final Area a = new Area();
+			if (null != sectionAreas[i]) a.add(sectionAreas[i]);
+			if (i-1 >= 0 && null != sectionAreas[i-1]) a.add(sectionAreas[i-1]);
+			if (i+1 < sectionAreas.length && null != sectionAreas[i+1]) a.add(sectionAreas[i+1]);
+			if (a.isEmpty()) continue;
 			scanAreas[i] = a;
 		}
 		// Collect the bounds of all subareas in each scanArea:
@@ -300,19 +305,30 @@ public final class MCCube {
 		sectionBounds.put(-1, sectionBounds.get(0));
 		sectionBounds.put(car.d, sectionBounds.get(car.d-1));
 
-		// Scan only relevant areas:
+		// Scan only relevant areas, and each cube only once: the bounds of different
+		// subareas overlap (and those of a hole lie within those of its outline), and
+		// scanning a cube twice duplicated its triangles (non-manifold mesh).
+		// One bit per cube, for x and y from -1 to w and h, set where any bounds reach.
+		final int sw = car.w + 2;
+		final BitSet scan = new BitSet();
 		final MCCube cube = new MCCube();
 		for (int z = -1; z < car.d + 1; z += 1) {
 			final ArrayList<Rectangle> bs = sectionBounds.get(z);
 			if (null == bs || bs.isEmpty()) continue;
+			scan.clear();
 			for (final Rectangle bounds : bs) {
-				for (int x = bounds.x -1; x < bounds.x + bounds.width +2; x+=1) {
-					for (int y = bounds.y -1; y < bounds.y + bounds.height +2; y+=1) {
-						cube.init(x, y, z);
-						cube.computeEdges(car);
-						cube.getTriangles(tri, car);
-					}
+				final int x0 = Math.max(-1, bounds.x -1),
+				          x1 = Math.min(car.w, bounds.x + bounds.width +1), // inclusive
+				          y0 = Math.max(-1, bounds.y -1),
+				          y1 = Math.min(car.h, bounds.y + bounds.height +1); // inclusive
+				for (int y = y0; y <= y1; y+=1) {
+					scan.set((y+1) * sw + x0+1, (y+1) * sw + x1+2);
 				}
+			}
+			for (int i = scan.nextSetBit(0); i >= 0; i = scan.nextSetBit(i+1)) {
+				cube.init(i % sw -1, i / sw -1, z);
+				cube.computeEdges(car);
+				cube.getTriangles(tri, car);
 			}
 
 			IJ.showProgress(z, car.d-2);
