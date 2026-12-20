@@ -1030,48 +1030,64 @@ abstract public class Loader {
 
 			synchronized (plock) {
 				try {
-					mipMap = fetchMipMapAWT( p, level, n_bytes );
-				} catch (final Throwable t) {
-					IJError.print(t);
-					mipMap = null;
-				}
+					// Check again: another thread may have loaded it since the check above
+					// (e.g. while this one was in releaseToFit), or the file is decoded twice.
+					synchronized (db_lock) {
+						final Image mawt = mawts.get( id, level );
+						if (null != mawt) {
+							final double scale = Math.pow( 2.0, level );
+							return new MipMapImage( mawt, scale, scale );
+						}
+					}
 
-				synchronized (db_lock) {
 					try {
-						if ( null != mipMap ) {
-							//Utils.log2("returning exact mawt from file for level " + level);
-							if ( REGENERATING != mipMap.image ) {
-								mawts.put( id, mipMap.image, level );
-								Display.repaintSnapshot(p);
-							}
-							return mipMap;
-						}
-
-						// Check if an appropriate level is cached
-						mipMap = mawts.getClosestAbove(id, level);
-
-						if ( mipMap == null ) {
-							// 3 - else, load closest level to it but still giving a larger image
-							final int lev = getClosestMipMapLevel(p, level, max_level); // finds the file for the returned level, otherwise returns zero
-							//Utils.log2("closest mipmap level is " + lev);
-							if (lev > -1) {
-								mipMap = fetchMipMapAWT( p, lev, n_bytes ); // overestimating n_bytes
-								if ( null != mipMap ) {
-									mawts.put( id, mipMap.image, lev );
-									//Utils.log2("from getClosestMipMapLevel: mawt is " + mawt);
-									Display.repaintSnapshot( p );
-									//Utils.log2("returning from getClosestMipMapAWT with level " + lev);
-									return mipMap;
-								}
-							} else if (ERROR_PATH_NOT_FOUND == lev) {
-								mipMap = new MipMapImage( NOT_FOUND, p.getWidth() / NOT_FOUND.getWidth(), p.getHeight() / NOT_FOUND.getHeight() );
-							}
-						} else {
-							return mipMap;
-						}
+						mipMap = fetchMipMapAWT( p, level, n_bytes );
 					} catch (final Throwable t) {
+						IJError.print(t);
+						mipMap = null;
+					}
+
+					if ( null != mipMap ) {
+						//Utils.log2("returning exact mawt from file for level " + level);
+						if ( REGENERATING != mipMap.image ) {
+							synchronized (db_lock) {
+								mawts.put( id, mipMap.image, level );
+							}
+							Display.repaintSnapshot(p);
+						}
+						return mipMap;
+					}
+
+					// Check if an appropriate level is cached
+					synchronized (db_lock) {
+						mipMap = mawts.getClosestAbove(id, level);
+					}
+					if ( null != mipMap ) return mipMap;
+
+					// 3 - else, load closest level to it but still giving a larger image.
+					// Not within db_lock: reading a file there blocks every other image fetch, painting included.
+					final int lev = getClosestMipMapLevel(p, level, max_level); // finds the file for the returned level, otherwise returns zero
+					//Utils.log2("closest mipmap level is " + lev);
+					if (lev > -1) {
+						mipMap = fetchMipMapAWT( p, lev, n_bytes ); // overestimating n_bytes
+						if ( null != mipMap ) {
+							synchronized (db_lock) {
+								mawts.put( id, mipMap.image, lev );
+							}
+							//Utils.log2("from getClosestMipMapLevel: mawt is " + mawt);
+							Display.repaintSnapshot( p );
+							//Utils.log2("returning from getClosestMipMapAWT with level " + lev);
+							return mipMap;
+						}
+					} else if (ERROR_PATH_NOT_FOUND == lev) {
+						mipMap = new MipMapImage( NOT_FOUND, p.getWidth() / NOT_FOUND.getWidth(), p.getHeight() / NOT_FOUND.getHeight() );
+					}
+				} catch (final Throwable t) {
+					synchronized (db_lock) {
 						handleCacheError(t);
-					} finally {
+					}
+				} finally {
+					synchronized (db_lock) {
 						removeImageLoadingLock(plock);
 					}
 				}
