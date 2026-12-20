@@ -517,13 +517,21 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 				final int new_layer_index = ls.indexOf(newLayer);
 				final int sign = new_layer_index - old_layer_index;
 
+				if (0 == sign) continue; // no direction of travel
+
 				final Area aroi = new Area(canvas.getSrcRect());
 				final double mag = canvas.getMagnification();
 
-				// Preload from most distant ahead to least.
-				// The assumption being that least distant are already cached.
+				// Preload from the nearest layer ahead to the most distant one, in the
+				// direction of travel and with the same step: the nearest one is shown next.
+				// Each key press restarts this loop, so loading the most distant layer first
+				// meant the next layer was rarely ready when browsing quickly.
+				// The new layer itself is not included: the canvas is already loading it.
 				//Utils.log2("-- started");
-				for (final Layer la : ls.getLayers(Math.max(0, Math.min(new_layer_index + sign * nLayers, ls.size() -1)), new_layer_index)) {
+				for (int k = 1; k <= nLayers; ++k) {
+					final int index = new_layer_index + k * sign;
+					if (index < 0 || index >= ls.size()) break;
+					final Layer la = ls.getLayer(index);
 					if (restart) break;
 					for (final Displayable d : la.getDisplayables(Patch.class, aroi, true)) {
 						if (restart) break;
