@@ -1173,7 +1173,12 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 		Field SIZE;
 		Field OFFSET;
 		Toolbar toolbar = Toolbar.getInstance();
+		/** Button height of ImageJ's toolbar. */
 		int size;
+		/** Button width of ImageJ's toolbar: not the same as its height. */
+		int width;
+		/** ImageJ draws its custom tools (TrakEM2's) after a gap of this width instead of a full button. */
+		int gap = 0;
 		int scale = 1;
 		//int offset;
 		ToolbarPanel() {
@@ -1197,8 +1202,19 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 				IJError.print(e);
 				scale = 1;
 			}
+			width = size;
+			try {
+				final Field buttonWidth = Toolbar.class.getDeclaredField("buttonWidth");
+				buttonWidth.setAccessible(true);
+				width = ((Integer)buttonWidth.get(null)).intValue();
+				final Field gapSize = Toolbar.class.getDeclaredField("gapSize");
+				gapSize.setAccessible(true);
+				gap = ((Integer)gapSize.get(null)).intValue();
+			} catch (final Exception e) {
+				// older ImageJ: square buttons, no gap
+			}
 			// Magic cocktail:
-			final Dimension dim = new Dimension(9 * size, size+size); // 9 buttons per row
+			final Dimension dim = new Dimension(9 * width, size+size); // 9 buttons per row
 			setMinimumSize(dim);
 			setPreferredSize(dim);
 			setMaximumSize(dim);
@@ -1235,11 +1251,15 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 					drawButton.invoke(toolbar, g, i);
 				}
 				drawButton.invoke(toolbar, g, Toolbar.ANGLE);
-				// newline
+				// newline: the second row starts with the magnifier, button 9 of ImageJ's
+				// toolbar. Shift by button widths (shifting by heights moved it to the left).
+				// ImageJ draws custom tools (and, with TrakEM2's tools, UNUSED as the first
+				// of them) after a gap narrower than a button: shift those by the gap too.
 				final AffineTransform aff = new AffineTransform();
-				aff.translate(-size*Toolbar.TEXT, size-1);
-				((Graphics2D)g).setTransform(aff);
 				for (; i<18; i++) {
+					final boolean custom = i == Toolbar.UNUSED || i >= Toolbar.CUSTOM1;
+					aff.setToTranslation(-width*9 - (custom ? gap : 0), size-1);
+					((Graphics2D)g).setTransform(aff);
 					drawButton.invoke(toolbar, g, i);
 				}
 				gr.drawImage(bi, 0, 0, null);
@@ -1266,12 +1286,14 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
         public void mousePressed(final MouseEvent me) {
 			int x = me.getX();
 			int y = me.getY();
+			// Map to ImageJ's toolbar coordinates: the inverse of the shifts in paint
 			if (y > size) {
-				if (x > size * 7) return; // off limits
-				x += size * 9;
+				if (x > width * 7) return; // off limits
+				x += width * 9;
+				if (x >= width * 12) x += gap; // custom tools
 				y -= size;
 			} else {
-				if (x > size * 9) return; // off limits
+				if (x > width * 9) return; // off limits
 			}
 			/*
 			if (Utils.isPopupTrigger(me)) {
