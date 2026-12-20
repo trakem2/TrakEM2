@@ -159,10 +159,12 @@ public final class MCCube {
 		for(int index = 0; index < 5; index++){
 			// if there's a triangle
 			if (faces[offset] != -1) {
-				// pick up vertexes of the current triangle
+				// pick up vertexes of the current triangle, in reverse order: the table
+				// winds triangles towards the inside (where intensity > threshold), and STL
+				// and OBJ exporters derive outward facet normals from the winding.
 				list.add(new Point3f(this.e[faces[offset+0]]));
-				list.add(new Point3f(this.e[faces[offset+1]]));
 				list.add(new Point3f(this.e[faces[offset+2]]));
+				list.add(new Point3f(this.e[faces[offset+1]]));
 			}
 			offset += 3;
 		}
