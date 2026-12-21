@@ -612,11 +612,15 @@ public class ElasticLayerAlignment
 
         }
 
-        /* pre-align by optimizing a piecewise linear model */
+        /*
+         * Pre-align by optimizing one approximate (translation ... homography)
+         * model per layer.  This is the "Approximate Optimizer" of the dialog,
+         * so it takes that section's iteration limits, not the spring mesh's.
+         */
 		initMeshes.optimize(
 				param.maxEpsilon * param.layerScale,
-				param.maxIterationsSpringMesh,
-				param.maxPlateauwidthSpringMesh );
+				param.maxIterationsOptimize,
+				param.maxPlateauwidthOptimize );
 		for ( int i = 0; i < layerRange.size(); ++i )
 			meshes.get( i ).init( tiles.get( i ).getModel() );
 
@@ -694,14 +698,14 @@ public class ElasticLayerAlignment
 		{
 			if ( propagateTransformBefore )
 			{
-				final ThinPlateSplineTransform tps = makeTPS( meshes.get( 0 ).getVA().keySet() );
+				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( 0 ).getVA().keySet() );
 				final int firstLayerIndex = first.getParent().getLayerIndex( first.getId() );
 				for ( int i = 0; i < firstLayerIndex; ++i )
                 {
-					applyTransformToLayer( layers.get( i ), tps, filter );
+					applyTransformToLayer( layers.get( i ), ct, filter );
                     for (final VectorData vd : vectorData)
                     {
-                        vd.apply(layers.get(i), infArea, tps);
+                        vd.apply(layers.get(i), infArea, ct);
                     }
                 }
 
@@ -709,14 +713,7 @@ public class ElasticLayerAlignment
 			if ( propagateTransformAfter )
 			{
 				final Layer last = layerRange.get( layerRange.size() - 1 );
-				final CoordinateTransform ct;
-				if ( param.useTps )
-					ct = makeTPS( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-				else {
-					final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
-					mls.setMatches( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-					ct = mls;
-				}
+				final CoordinateTransform ct = makeLayerTransform( param, meshes.get( meshes.size() - 1 ).getVA().keySet() );
 				final int lastLayerIndex = last.getParent().getLayerIndex( last.getId() );
 				for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
                 {
@@ -734,11 +731,11 @@ public class ElasticLayerAlignment
 			IJ.showProgress( 0, layerRange.size() );
 
 			final Layer layer = layerRange.get( l );
-			final ThinPlateSplineTransform tps = makeTPS( meshes.get( l ).getVA().keySet() );
-			applyTransformToLayer( layer, tps, filter );
+			final CoordinateTransform ct = makeLayerTransform( param, meshes.get( l ).getVA().keySet() );
+			applyTransformToLayer( layer, ct, filter );
             for (final VectorData vd : vectorData)
             {
-                vd.apply(layer, infArea, tps);
+                vd.apply(layer, infArea, ct);
             }
 
 			if ( Thread.interrupted() )
@@ -778,6 +775,23 @@ public class ElasticLayerAlignment
 		}
 
 		Utils.log( "Done." );
+	}
+
+	/**
+	 * Build the transform that is applied to a layer from its optimized
+	 * spring mesh: a thin plate spline or a moving least squares transform,
+	 * as chosen by {@link Param#useTps}.  Every layer, inside the aligned
+	 * range or propagated before or after it, must go through here so that
+	 * the whole stack uses one kind of transform.
+	 */
+	final static protected CoordinateTransform makeLayerTransform( final Param param, final Set< PointMatch > matches ) throws Exception
+	{
+		if ( param.useTps )
+			return makeTPS( matches );
+
+		final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
+		mls.setMatches( matches );
+		return mls;
 	}
 
 	final static protected ThinPlateSplineTransform makeTPS( final Set< PointMatch > matches ) throws Exception
@@ -930,12 +944,13 @@ public class ElasticLayerAlignment
         }
 
         /* match and filter feature correspondences */
-        int numFailures = 0;
-
         final double pointMatchScale = param.layerScale / scale;
 
         for ( int i = 0; i < layerRange.size(); ++i )
         {
+            /* count consecutive failures for this reference layer only */
+            int numFailures = 0;
+
             final ArrayList< Thread > threads = new ArrayList< Thread >( param.maxNumThreads );
 
             final int sliceA = i;
@@ -944,8 +959,13 @@ public class ElasticLayerAlignment
 
             final String layerNameA = layerName( layerA );
 
-            for ( int j = i + 1; j < range; )
-J:            {
+            /*
+             * The label must sit on the loop itself: on the loop body,
+             * `break J` would only end the current batch of threads and the
+             * search would carry on past the gap.
+             */
+J:          for ( int j = i + 1; j < range; )
+            {
                 final int numThreads = Math.min( param.maxNumThreads, range - j );
                 final ArrayList< Triple< Integer, Integer, AbstractModel< ? > > > models =
                         new ArrayList< Triple< Integer, Integer, AbstractModel< ? > > >( numThreads );
@@ -1156,8 +1176,9 @@ J:            {
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref - firstIn >= 0 )
-			fixedLayers.add( layerRange.get( ref - firstIn ) );
+		/* layerRange is ascending, so index from the smaller end, not from firstIn */
+		if ( ref >= first && ref <= last )
+			fixedLayers.add( layerRange.get( ref - first ) );
 
 		Utils.log( layerRange.size() + "" );
 
@@ -1221,9 +1242,9 @@ J:            {
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref1 - first >= 0 )
+		if ( ref1 >= first && ref1 <= last )
 			fixedLayers.add( layerRange.get( ref1 - first ) );
-		if ( ref2 - first >= 0 )
+		if ( ref2 >= first && ref2 <= last )
 			fixedLayers.add( layerRange.get( ref2 - first ) );
 
 		Utils.log( layerRange.size() + "" );
