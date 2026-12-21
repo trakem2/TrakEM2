@@ -151,6 +151,14 @@
 
 		<_3D_Viewer.version>5.0.0</_3D_Viewer.version>
 		<VectorString.version>3.0.0</VectorString.version>
+
+		<!--
+		  NB: elastic layer alignment needs BlockMatching.prepareSource/prepareTarget/
+		  prepareTargetMask/matchByMaximalPMCCFromPrepared and the ExecutorService
+		  overloads of SpringMesh.optimizeMeshes(2), new in mpicbg 1.6.8.
+		  Remove once pom-scijava manages mpicbg >= 1.6.8.
+		-->
+		<mpicbg.version>1.6.8</mpicbg.version>
 	</properties>
 
 	<repositories>

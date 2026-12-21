@@ -138,6 +138,10 @@ final public class AlignmentUtils
 		final AtomicInteger counter = new AtomicInteger( 0 );
 		final ArrayList< Future< ArrayList< Feature > > > siftTasks = new ArrayList< Future< ArrayList< Feature > > >();
 
+		/* free memory once, not in each task: tasks run concurrently, and each releaseAll()
+		 * flushed the images that the other tasks were rendering */
+		if ( !layerRange.isEmpty() ) layerRange.get( 0 ).getProject().getLoader().releaseAll();
+
         for (final Layer layer : layerRange)
         {
             siftTasks.add(exec.submit(
@@ -159,7 +163,7 @@ final public class AlignmentUtils
 			Utils.log( "Feature extraction interrupted." );
 			IJError.print( e );
 			siftTasks.clear();
-			//exec.shutdownNow();
+			exec.shutdownNow();
 			throw e;
 		}
 		catch ( final ExecutionException e )
@@ -167,13 +171,17 @@ final public class AlignmentUtils
 			Utils.log( "Execution exception during feature extraction." );
 			IJError.print( e );
 			siftTasks.clear();
-			//exec.shutdownNow();
+			exec.shutdownNow();
 			throw e;
+		}
+		finally
+		{
+			/* each ExecutorProvider call creates a new pool: release its threads */
+			exec.shutdown();
 		}
 
 		siftTasks.clear();
         IJ.log("Extracted features in " + (System.currentTimeMillis() - sTime) + "ms");
-		//exec.shutdown();
 	}
 
     private static class LayerFeatureCallable implements Callable<ArrayList<Feature>>, Serializable
@@ -216,9 +224,6 @@ final public class AlignmentUtils
 
             if ( null == fs )
             {
-                /* free memory */
-                layer.getProject().getLoader().releaseAll();
-
                 final FloatArray2DSIFT sift = new FloatArray2DSIFT( siftParam );
                 final SIFT ijSIFT = new SIFT( sift );
                 fs = new ArrayList< Feature >();

@@ -35,13 +35,17 @@ public class DefaultExecutorProvider extends ExecutorProvider
     public ExecutorService getService(int nThreads)
     {
         int nCpu = Runtime.getRuntime().availableProcessors();
-        int poolSize = nCpu / nThreads;
+        int poolSize = nCpu / Math.max(1, nThreads);
         return Executors.newFixedThreadPool(poolSize < 1 ? 1 : poolSize);
     }
 
     public ExecutorService getService(float fractionThreads)
     {
-        int nThreads = (int)(fractionThreads * (float)Runtime.getRuntime().availableProcessors());
-        return getService(nThreads);
+        // Each Callable needs fractionThreads of the machine, so run 1 / fractionThreads at once.
+        // Not via getService((int)(fractionThreads * nCpu)): the truncation gave 0 threads per
+        // Callable, and a division by zero, for some core counts (e.g. 1/41 on 41 cores) and for
+        // fractions below 1/nCpu, and rounded the pool size (e.g. 1/3 on 8 cores ran 4 at once).
+        int poolSize = fractionThreads > 0 ? (int)Math.round(1.0 / fractionThreads) : 1;
+        return Executors.newFixedThreadPool(poolSize < 1 ? 1 : poolSize);
     }
 }

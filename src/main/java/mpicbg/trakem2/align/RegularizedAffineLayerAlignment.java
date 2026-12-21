@@ -283,8 +283,6 @@ public class RegularizedAffineLayerAlignment
 	{
 		final double scale = Math.min( 1.0, Math.min( ( double )param.ppm.sift.maxOctaveSize / ( double )box.width, ( double )param.ppm.sift.maxOctaveSize / ( double )box.height ) );
 
-        final ExecutorService exec = ExecutorProvider.getExecutorService(1.0f / (float)param.maxNumThreads);
-
 		/* create tiles and models for all layers */
 		final ArrayList< Tile< ? > > tiles = new ArrayList< Tile< ? > >();
 		final AbstractAffineModel2D< ? > m = ( AbstractAffineModel2D< ? > )Util.createModel( param.desiredModelIndex );
@@ -321,57 +319,67 @@ public class RegularizedAffineLayerAlignment
         final ArrayList<Future<Triple<Integer, Integer, Collection<PointMatch>>>> modelFutures =
                 new ArrayList<Future<Triple<Integer, Integer, Collection<PointMatch>>>>();
 
-		for ( int i = 0; i < layerRange.size(); ++i )
+		/* created here, after feature extraction, so that every exit below shuts it down */
+		final ExecutorService exec = ExecutorProvider.getExecutorService(1.0f / (float)param.maxNumThreads);
+		try
 		{
-			final int range = Math.min( layerRange.size(), i + param.maxNumNeighbors + 1 );
-
-			for ( int j = i + 1; j < range; ++j)
+			for ( int i = 0; i < layerRange.size(); ++i )
 			{
-                    modelFutures.add(exec.submit(
-                            new CorrespondenceCallable(
-                                    param,
-                                    layerRange.get(i), layerRange.get(j),
-                                    pointMatchScale,
-                                    i, j)));
+				final int range = Math.min( layerRange.size(), i + param.maxNumNeighbors + 1 );
 
+				for ( int j = i + 1; j < range; ++j)
+				{
+	                    modelFutures.add(exec.submit(
+	                            new CorrespondenceCallable(
+	                                    param,
+	                                    layerRange.get(i), layerRange.get(j),
+	                                    pointMatchScale,
+	                                    i, j)));
+
+				}
 			}
+
+	        // Assume that futures are ordered in Triple.a
+	        try
+	        {
+	            for (final Future<Triple<Integer, Integer, Collection<PointMatch>>> future :
+	                    modelFutures)
+	            {
+	                final Triple<Integer, Integer, Collection<PointMatch>> pair = future.get();
+
+	                if (lastA != pair.a)
+	                {
+	                    numFailures = 0;
+	                    lastA = pair.a;
+	                }
+
+	                if (pair.c == null)
+	                {
+	                    numFailures++;
+	                    //TODO: Cancel futures associated with pair.a
+	                }
+	                else if (numFailures < param.maxNumFailures)
+	                {
+	                    pairs.add(pair);
+	                }
+	            }
+	        }
+	        catch (final InterruptedException ie)
+	        {
+	            Utils.log( "Establishing feature correspondences interrupted." );
+	            for (final Future<Triple<Integer, Integer, Collection<PointMatch>>> future :
+	                    modelFutures)
+	            {
+	                future.cancel(true);
+	            }
+	            return;
+	        }
 		}
-
-        // Assume that futures are ordered in Triple.a
-        try
-        {
-            for (final Future<Triple<Integer, Integer, Collection<PointMatch>>> future :
-                    modelFutures)
-            {
-                final Triple<Integer, Integer, Collection<PointMatch>> pair = future.get();
-
-                if (lastA != pair.a)
-                {
-                    numFailures = 0;
-                    lastA = pair.a;
-                }
-
-                if (pair.c == null)
-                {
-                    numFailures++;
-                    //TODO: Cancel futures associated with pair.a
-                }
-                else if (numFailures < param.maxNumFailures)
-                {
-                    pairs.add(pair);
-                }
-            }
-        }
-        catch (final InterruptedException ie)
-        {
-            Utils.log( "Establishing feature correspondences interrupted." );
-            for (final Future<Triple<Integer, Integer, Collection<PointMatch>>> future :
-                    modelFutures)
-            {
-                future.cancel(true);
-            }
-            return;
-        }
+		finally
+		{
+			/* each ExecutorProvider call creates a new pool: release its threads */
+			exec.shutdown();
+		}
 
         /* collect successfully matches pairs and break the search on gaps */
 /*

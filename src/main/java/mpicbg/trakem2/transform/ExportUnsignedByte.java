@@ -79,7 +79,11 @@ public class ExportUnsignedByte
 			final double aK = Math.max( patch.getWidth() / patch.getOWidth(),
 								        patch.getHeight() / patch.getOHeight() );
 			
-			final double K = aK > 1.0 ? 1.0 : Math.min(1.0, scale * aK);
+			// Not "aK > 1.0 ? 1.0": aK is the bounding box over the original size, which exceeds 1
+			// for any rotated or non-linearly transformed patch, and K = 1 then loaded the full
+			// resolution mipmap regardless of the scale (e.g. 0.1 for alignment). min(1, ...)
+			// already gives full resolution when the patch is shown larger than its original size.
+			final double K = Math.min(1.0, scale * aK);
 
 			// MipMap image, already including any coordinate transforms and the alpha mask (if any), by definition.
 			final MipMapImage mipMap = patch.getProject().getLoader().fetchImage(patch, K);
@@ -122,7 +126,9 @@ public class ExportUnsignedByte
 			final double aK = Math.max( patch.getWidth() / patch.getOWidth(),
 					                    patch.getHeight() / patch.getOHeight() );
 			
-			if ( aK > 1.0 || aK * scale > 1.0 ) {
+			// Only when the target is larger than the original: otherwise downsample,
+			// also for rotated or non-linearly transformed patches, whose aK exceeds 1 (see MipMapSource).
+			if ( aK * scale > 1.0 ) {
 				return new ImageData( pai.target.convertToByteProcessor(true), pai.getMask(), 1.0, 1.0 );
 			}
 			
