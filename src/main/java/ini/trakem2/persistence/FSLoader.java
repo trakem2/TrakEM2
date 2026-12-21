@@ -2036,12 +2036,14 @@ public final class FSLoader extends Loader {
 							int w = (int)pa.getWidth();
 							int h = (int)pa.getHeight();
 							int level = 0;
-							final String filename = new File(getAbsolutePath(pa)).getName() + "." + pa.getId() + mExt;
 							do {
 								w /= 2;
 								h /= 2;
 								level++;
-								if (!new File(dir_mipmaps + level + "/" + filename).exists()) {
+								// Was dir_mipmaps + level + "/" + name + "." + id + mExt, a layout no longer
+								// written: never found, so every patch was regenerated.
+								final String path = getMipMapPath(pa, level);
+								if (null == path || !new File(path).exists()) {
 									ow = true;
 									break;
 								}
@@ -2284,6 +2286,15 @@ public final class FSLoader extends Loader {
 		return null != dir_mipmaps;
 	}
 
+	/** The path of the mipmap file of @param patch at @param level, as written by
+	 *  generateMipMaps (see createMipMapRelPath) and read by fetchMipMap, e.g.
+	 *  dir_mipmaps/2/12/34/5.image.tif.jpg for Patch id=12345; null if the patch has no path. */
+	private final String getMipMapPath(final Patch patch, final int level) {
+		final String filename = getInternalFileName(patch);
+		if (null == filename) return null;
+		return new StringBuilder(dir_mipmaps).append(level).append('/').append(createIdPath(Long.toString(patch.getId()), filename, mExt)).toString();
+	}
+
 	/** Return the closest level to {@code level} that exists as a file.
 	 *  If no valid path is found for the patch, returns ERROR_PATH_NOT_FOUND.
 	 */
@@ -2293,7 +2304,6 @@ public final class FSLoader extends Loader {
 		try {
 			final String path = getAbsolutePath(patch);
 			if (null == path) return ERROR_PATH_NOT_FOUND;
-			final String filename = new File(path).getName() + mExt;
 			if (isURL(dir_mipmaps)) {
 				if (level <= 0) return 0;
 				// choose the smallest dimension
@@ -2302,7 +2312,9 @@ public final class FSLoader extends Loader {
 				return level;
 			} else {
 				do {
-					final File f = new File(new StringBuilder(dir_mipmaps).append(level).append('/').append(filename).toString());
+					// Was dir_mipmaps + level + "/" + filename + mExt, a layout no longer written:
+					// never found, so this method always returned 0, the full-resolution level.
+					final File f = new File(getMipMapPath(patch, level));
 					if (f.exists()) {
 						return level;
 					}
@@ -2352,14 +2364,11 @@ public final class FSLoader extends Loader {
 		
 		final double scale = Math.pow( 2.0, level );
 
-		final String filename = getInternalFileName(patch);
-		if (null == filename) {
+		final String path = getMipMapPath(patch, level);
+		if (null == path) {
 			Utils.log2("null internal filename!");
 			return null;
 		}
-
-		// New style:
-		final String path = new StringBuilder(dir_mipmaps).append(  level ).append('/').append(createIdPath(Long.toString(patch.getId()), filename, mExt)).toString();
 
 		//releaseToFit(n_bytes * 8); // eight times, for the jpeg decoder alloc/dealloc at least 2 copies, and with alpha even one more
 		// TODO the x8 is overly exaggerated
