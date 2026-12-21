@@ -2386,8 +2386,11 @@ public final class Patch extends Displayable implements ImageData {
 		try {
 			final File f = new File(createCTFilePath(ctID));
 			Utils.ensure(f);
+			final byte[] bytes = ct.toXML("\t\t\t\t").getBytes();
 			ra = new RandomAccessFile(f, "rw");
-			ra.write(ct.toXML("\t\t\t\t").getBytes());
+			ra.write(bytes);
+			// "rw" does not truncate: drop any tail left by a longer, older file
+			ra.setLength(bytes.length);
 			return true;
 		} finally {
 			if (null != ra) try { ra.close(); } catch (final Exception e) { IJError.print(e); }

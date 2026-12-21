@@ -517,13 +517,21 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 				final int new_layer_index = ls.indexOf(newLayer);
 				final int sign = new_layer_index - old_layer_index;
 
+				if (0 == sign) continue; // no direction of travel
+
 				final Area aroi = new Area(canvas.getSrcRect());
 				final double mag = canvas.getMagnification();
 
-				// Preload from most distant ahead to least.
-				// The assumption being that least distant are already cached.
+				// Preload from the nearest layer ahead to the most distant one, in the
+				// direction of travel and with the same step: the nearest one is shown next.
+				// Each key press restarts this loop, so loading the most distant layer first
+				// meant the next layer was rarely ready when browsing quickly.
+				// The new layer itself is not included: the canvas is already loading it.
 				//Utils.log2("-- started");
-				for (final Layer la : ls.getLayers(Math.max(0, Math.min(new_layer_index + sign * nLayers, ls.size() -1)), new_layer_index)) {
+				for (int k = 1; k <= nLayers; ++k) {
+					final int index = new_layer_index + k * sign;
+					if (index < 0 || index >= ls.size()) break;
+					final Layer la = ls.getLayer(index);
 					if (restart) break;
 					for (final Displayable d : la.getDisplayables(Patch.class, aroi, true)) {
 						if (restart) break;
@@ -770,7 +778,9 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 			Display.ht_later.put(this, props);
 		}
 		this.layer = layer;
-		IJ.addEventListener(this);
+		// NB: IJ.addEventListener(this) was already called above. Registering
+		// twice left this Display in ImageJ's static listener list after
+		// destroy(), which removes it once, keeping the whole project in memory.
 
 		// addDisplay(this) will be called inside the loop in openLater, see below
 	}
@@ -1653,11 +1663,27 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 	protected void destroy() {
 		// Set a new front if any and remove from the list of open Displays
 		removeDisplay(this);
+		synchronized (ht_later) {
+			ht_later.remove(this);
+		}
 		// Inactivate this Display:
 		dispatcher.quit();
-		canvas.setReceivesInput(false);
 		slt.quit();
 		imagePreloader.interrupt();
+		IJ.removeEventListener(this);
+		bytypelistener = null;
+		active = null;
+		if (null != selection) selection.clear();
+
+		// A Display read from XML but never opened (e.g. a project opened with
+		// open_displays = false) has no GUI: nothing more to release.
+		if (null == canvas) return;
+
+		canvas.setReceivesInput(false);
+		// ImageJ keeps one "temporary current image" per thread, in a static table.
+		// The FakeImagePlus set there (mostly by the AWT event thread, which never
+		// ends) references this Display and through it the whole project.
+		forgetTempCurrentImage(canvas.getFakeImagePlus());
 
 		// update the coloring in the ProjectTree and LayerTree
 		if (!project.isBeingDestroyed()) {
@@ -1678,15 +1704,22 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 		canvas.removeKeyListener(canvas);
 		tabs.removeChangeListener(tabs_listener);
 		tabs.removeKeyListener(canvas);
-		IJ.removeEventListener(this);
-		bytypelistener = null;
 		canvas.destroy();
 		navigator.destroy();
 		scroller.removeAdjustmentListener(scroller_listener);
 		frame.setVisible(false);
-		//no need, and throws exception//frame.dispose();
-		active = null;
-		if (null != selection) selection.clear();
+		// AWT keeps every hidden but undisposed window reachable, and with it this
+		// Display and its project. Dispose on the event thread, and empty the frame:
+		// Swing may still hold on to the most recently disposed window for a while.
+		final JFrame f = frame;
+		SwingUtilities.invokeLater(new Runnable() {
+			@Override
+			public void run() {
+				f.dispose();
+				f.getContentPane().removeAll();
+				f.setJMenuBar(null);
+			}
+		});
 
 		// repaint layer tree (to update the label color)
 		try {
@@ -1694,6 +1727,35 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 		} catch (final Exception e) {} // ignore swing sync bullshit when closing everything too fast
 		// remove the drag and drop listener
 		dnd.destroy();
+	}
+
+	/**
+	 * Remove {@code imp} from ImageJ's per-thread "temporary current image" table
+	 * for every thread that has it set, so that it can be garbage collected.
+	 * {@link WindowManager} offers no way to clear another thread's entry without
+	 * possibly clearing an unrelated image, so the table is read by reflection;
+	 * if that fails, the entry of the AWT event thread is cleared when it still
+	 * holds {@code imp}.
+	 */
+	static private void forgetTempCurrentImage(final ImagePlus imp) {
+		if (null == imp) return;
+		try {
+			final java.lang.reflect.Field f = WindowManager.class.getDeclaredField("tempImageTable");
+			f.setAccessible(true);
+			final Map<?,?> table = (Map<?,?>) f.get(null);
+			synchronized (table) {
+				table.values().removeIf(v -> v == imp);
+			}
+			return;
+		} catch (final Throwable t) {
+			Utils.log2("Could not inspect WindowManager.tempImageTable: " + t);
+		}
+		SwingUtilities.invokeLater(new Runnable() {
+			@Override
+			public void run() {
+				if (WindowManager.getTempCurrentImage() == imp) WindowManager.setTempCurrentImage(null);
+			}
+		});
 	}
 
 	/** Find all Display instances that contain a Layer of the given project and close them without removing the Display entries from the database. */
@@ -1705,6 +1767,16 @@ public final class Display extends DBObject implements ActionListener, IJEventLi
 				removeDisplay(d[i]);
 				d[i].destroy();
 			}
+		}
+		// Displays read from XML but never opened are only in ht_later
+		synchronized (ht_later) {
+			for (final Display dl : new ArrayList<Display>(ht_later.keySet())) {
+				if (dl.getProject() == project) dl.destroy(); // removes it from ht_later
+			}
+		}
+		// Annotation documents are keyed by the project's Displayable objects
+		synchronized (annot_docs) {
+			annot_docs.keySet().removeIf(dob -> dob.getProject() == project);
 		}
 	}
 

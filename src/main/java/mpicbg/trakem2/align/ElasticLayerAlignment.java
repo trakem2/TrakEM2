@@ -32,8 +32,10 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import ij.IJ;
@@ -66,6 +68,7 @@ import mpicbg.models.Transforms;
 import mpicbg.models.TranslationModel2D;
 import mpicbg.models.Vertex;
 import mpicbg.trakem2.align.concurrent.BlockMatchPairCallable;
+import mpicbg.trakem2.align.concurrent.BlockMatchingImageCache;
 import mpicbg.trakem2.transform.CoordinateTransform;
 import mpicbg.trakem2.transform.MovingLeastSquaresTransform2;
 import mpicbg.trakem2.transform.ThinPlateSplineTransform;
@@ -405,9 +408,6 @@ public class ElasticLayerAlignment
 			final boolean propagateTransformAfter,
 			final Filter< Patch > filter ) throws Exception
 	{
-        final ExecutorService service = ExecutorProvider.getExecutorService(1.0f);
-
-
 		/* create tiles and models for all layers */
 		final ArrayList< Tile< ? > > tiles = new ArrayList< Tile< ? > >();
 		for ( int i = 0; i < layerRange.size(); ++i )
@@ -441,7 +441,9 @@ public class ElasticLayerAlignment
 
 		if ( !param.isAligned )
 		{
+			final long tSift = System.currentTimeMillis();
 		    preAlignStack(param, project, layerRange, box, filter, pairs);
+			Utils.log( "SIFT pre-alignment took " + ( System.currentTimeMillis() - tSift ) + " ms" );
 		}
 		else
 		{
@@ -483,46 +485,99 @@ public class ElasticLayerAlignment
 
 		Utils.log( "effective block radius = " + blockRadius );
 
-        final ArrayList<Future<BlockMatchPairCallable.BlockMatchResults>> futures =
-                new ArrayList<Future<BlockMatchPairCallable.BlockMatchResults>>(pairs.size());
+		/*
+		 * Block matching, many layer pairs at once.
+		 *
+		 * Each layer is rendered and prepared once (BlockMatchingImageCache)
+		 * instead of once per pair, about 2 x maxNumNeighbors times.  Pairs run
+		 * in parallel, each searching its blocks single-threaded, so there are
+		 * no nested thread pools.  Pairs are submitted in layer order and at
+		 * most 2 x (pairs at once) are queued or running, so a layer's images
+		 * are dropped soon after its last pair and only a sliding window of
+		 * layers is held in memory.
+		 */
+		final long tBlockMatching = System.currentTimeMillis();
 
-
+		final ArrayList< Triple< Integer, Integer, AbstractModel< ? > > > pairsToMatch =
+				new ArrayList< Triple< Integer, Integer, AbstractModel< ? > > >( pairs.size() );
+		final int[] layerUses = new int[ layerRange.size() ];
 		for ( final Triple< Integer, Integer, AbstractModel< ? > > pair : pairs )
 		{
-			/* free memory */
-			project.getLoader().releaseAll();
+			if ( fixedLayers.contains( layerRange.get( pair.a ) ) && fixedLayers.contains( layerRange.get( pair.b ) ) )
+				continue;
+			pairsToMatch.add( pair );
+			++layerUses[ pair.a ];
+			++layerUses[ pair.b ];
+		}
 
-			final SpringMesh m1 = meshes.get( pair.a );
-			final SpringMesh m2 = meshes.get( pair.b );
+		final int numThreads = Math.max( 1, param.maxNumThreads );
+		final int pairsAtOnce = Math.max( 1, Math.min( numThreads, pairsToMatch.size() ) );
+		final int threadsPerPair = Math.max( 1, numThreads / pairsAtOnce );
+		/* ExecutorProvider semantics: runs (number of cores / threadsPerPair) pairs at a time */
+		final ExecutorService service = ExecutorProvider.getExecutorService( threadsPerPair );
+		final Semaphore queued = new Semaphore( 2 * pairsAtOnce );
 
+		final BlockMatchingImageCache imageCache =
+				new BlockMatchingImageCache( layerRange, filter, box, param.layerScale, layerUses );
 
-			final ArrayList< Vertex > v1 = m1.getVertices();
-			final ArrayList< Vertex > v2 = m2.getVertices();
+		/* free memory once, not before every pair: pairs now run concurrently */
+		project.getLoader().releaseAll();
 
-			final Layer layer1 = layerRange.get( pair.a );
-			final Layer layer2 = layerRange.get( pair.b );
+		final ArrayList< BlockMatchPairCallable.BlockMatchResults > blockMatchResults =
+				new ArrayList< BlockMatchPairCallable.BlockMatchResults >( pairsToMatch.size() );
+		try
+		{
+			final ArrayList< Future< BlockMatchPairCallable.BlockMatchResults > > futures =
+					new ArrayList< Future< BlockMatchPairCallable.BlockMatchResults > >( pairsToMatch.size() );
 
-			final boolean layer1Fixed = fixedLayers.contains(layer1);
-			final boolean layer2Fixed = fixedLayers.contains(layer2);
-
-
-			if ( !( layer1Fixed && layer2Fixed ) )
+			for ( final Triple< Integer, Integer, AbstractModel< ? > > pair : pairsToMatch )
 			{
-                final BlockMatchPairCallable bmpc = new BlockMatchPairCallable(
-                        pair,
-                        layerRange,
-                        layer1Fixed, layer2Fixed,
-                        filter,
-                        param,
-                        v1, v2,
-                        box);
-                futures.add(service.submit(bmpc));
-            }
-        }
+				final Layer layer1 = layerRange.get( pair.a );
+				final Layer layer2 = layerRange.get( pair.b );
 
-        for (final Future<BlockMatchPairCallable.BlockMatchResults> future : futures)
+				final BlockMatchPairCallable bmpc = new BlockMatchPairCallable(
+						pair,
+						layerRange,
+						fixedLayers.contains( layer1 ), fixedLayers.contains( layer2 ),
+						filter,
+						param,
+						meshes.get( pair.a ).getVertices(), meshes.get( pair.b ).getVertices(),
+						box,
+						imageCache,
+						threadsPerPair );
+
+				queued.acquire();
+				futures.add( service.submit( new Callable< BlockMatchPairCallable.BlockMatchResults >()
+				{
+					@Override
+					public BlockMatchPairCallable.BlockMatchResults call() throws Exception
+					{
+						try
+						{
+							return bmpc.call();
+						}
+						finally
+						{
+							queued.release();
+						}
+					}
+				} ) );
+			}
+
+			for ( final Future< BlockMatchPairCallable.BlockMatchResults > future : futures )
+				blockMatchResults.add( future.get() );
+		}
+		finally
+		{
+			/* also interrupts running pairs if one failed or we were interrupted */
+			service.shutdownNow();
+		}
+
+		Utils.log( "Block matching " + pairsToMatch.size() + " layer pairs (" + pairsAtOnce + " at once) took " +
+				( System.currentTimeMillis() - tBlockMatching ) + " ms" );
+
+        for (final BlockMatchPairCallable.BlockMatchResults results : blockMatchResults)
         {
-            final BlockMatchPairCallable.BlockMatchResults results = future.get();
             final Collection<PointMatch> pm12 = results.pm12, pm21 = results.pm21;
             final Triple<Integer, Integer, AbstractModel<?>> pair = results.pair;
             final Tile< ? > t1 = tiles.get( pair.a );
@@ -612,15 +667,24 @@ public class ElasticLayerAlignment
 
         }
 
-        /* pre-align by optimizing a piecewise linear model */
+        /*
+         * Pre-align by optimizing one approximate (translation ... homography)
+         * model per layer.  This is the "Approximate Optimizer" of the dialog,
+         * so it takes that section's iteration limits, not the spring mesh's.
+         */
 		initMeshes.optimize(
 				param.maxEpsilon * param.layerScale,
-				param.maxIterationsSpringMesh,
-				param.maxPlateauwidthSpringMesh );
+				param.maxIterationsOptimize,
+				param.maxPlateauwidthOptimize );
 		for ( int i = 0; i < layerRange.size(); ++i )
 			meshes.get( i ).init( tiles.get( i ).getModel() );
 
-		/* optimize the meshes */
+		/*
+		 * Optimize the meshes.  Each iteration's phases run over the meshes in
+		 * parallel; mpicbg combines the per-mesh results in mesh order, so the
+		 * result is the same as optimizing serially.
+		 */
+		final ExecutorService meshService = ExecutorProvider.getExecutorService( 1 );
 		try
 		{
 			final long t0 = System.currentTimeMillis();
@@ -634,7 +698,8 @@ public class ElasticLayerAlignment
 						param.maxEpsilon * param.layerScale,
 						param.maxIterationsSpringMesh,
 						param.maxPlateauwidthSpringMesh,
-						param.visualize );
+						param.visualize,
+						meshService );
 			}
 			else
 			{
@@ -643,7 +708,9 @@ public class ElasticLayerAlignment
 						param.maxEpsilon * param.layerScale,
 						param.maxIterationsSpringMesh,
 						param.maxPlateauwidthSpringMesh,
-						param.visualize );
+						0.5, // the default maxStepSize of the overloads without it
+						param.visualize,
+						meshService );
 			}
 
 			Utils.log("Done optimizing spring meshes. Took " + (System.currentTimeMillis() - t0) + " ms");
@@ -654,6 +721,16 @@ public class ElasticLayerAlignment
 			Utils.log( "There were not enough data points to get the spring mesh optimizing." );
 			e.printStackTrace();
 			return;
+		}
+		catch ( final InterruptedException e )
+		{
+			Utils.log( "Spring mesh optimization interrupted.  No transformations were applied." );
+			Thread.currentThread().interrupt();
+			return;
+		}
+		finally
+		{
+			meshService.shutdownNow();
 		}
 
 		/* translate relative to bounding box */
@@ -689,65 +766,122 @@ public class ElasticLayerAlignment
         vectorData.addAll(Utils.castCollection(ls.getZDisplayables(VectorData.class, true),
                 VectorData.class, true));
 
-		/* transfer layer transform into patch transforms and append to patches */
-		if ( propagateTransformBefore || propagateTransformAfter )
-		{
-			if ( propagateTransformBefore )
-			{
-				final ThinPlateSplineTransform tps = makeTPS( meshes.get( 0 ).getVA().keySet() );
-				final int firstLayerIndex = first.getParent().getLayerIndex( first.getId() );
-				for ( int i = 0; i < firstLayerIndex; ++i )
-                {
-					applyTransformToLayer( layers.get( i ), tps, filter );
-                    for (final VectorData vd : vectorData)
-                    {
-                        vd.apply(layers.get(i), infArea, tps);
-                    }
-                }
+		/*
+		 * Transfer the layer transforms into patch transforms, in parallel
+		 * across layers.  Previously layers were done one after the other, with
+		 * threads only over the patches of one layer, so stacks with one or a
+		 * few tiles per layer ran on about one core.
+		 *
+		 * Layers propagated before the range take the first mesh's transform,
+		 * those after it the last mesh's, as before.
+		 */
+		final long tApply = System.currentTimeMillis();
 
-			}
-			if ( propagateTransformAfter )
+		final ArrayList< Layer > targetLayers = new ArrayList< Layer >();
+		final ArrayList< Integer > meshOfTargetLayer = new ArrayList< Integer >();
+		if ( propagateTransformBefore )
+		{
+			final int firstLayerIndex = ls.getLayerIndex( first.getId() );
+			for ( int i = 0; i < firstLayerIndex; ++i )
 			{
-				final Layer last = layerRange.get( layerRange.size() - 1 );
-				final CoordinateTransform ct;
-				if ( param.useTps )
-					ct = makeTPS( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-				else {
-					final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
-					mls.setMatches( meshes.get( meshes.size() - 1 ).getVA().keySet() );
-					ct = mls;
-				}
-				final int lastLayerIndex = last.getParent().getLayerIndex( last.getId() );
-				for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
-                {
-                    applyTransformToLayer( layers.get( i ), ct, filter );
-                    for (final VectorData vd : vectorData)
-                    {
-                        vd.apply(layers.get(i), infArea, ct);
-                    }
-                }
+				targetLayers.add( layers.get( i ) );
+				meshOfTargetLayer.add( 0 );
+			}
+		}
+		if ( propagateTransformAfter )
+		{
+			final int lastLayerIndex = ls.getLayerIndex( layerRange.get( layerRange.size() - 1 ).getId() );
+			for ( int i = lastLayerIndex + 1; i < layers.size(); ++i )
+			{
+				targetLayers.add( layers.get( i ) );
+				meshOfTargetLayer.add( meshes.size() - 1 );
 			}
 		}
 		for ( int l = 0; l < layerRange.size(); ++l )
 		{
-			IJ.showStatus( "Applying transformation to patches ..." );
-			IJ.showProgress( 0, layerRange.size() );
+			targetLayers.add( layerRange.get( l ) );
+			meshOfTargetLayer.add( l );
+		}
 
-			final Layer layer = layerRange.get( l );
-			final ThinPlateSplineTransform tps = makeTPS( meshes.get( l ).getVA().keySet() );
-			applyTransformToLayer( layer, tps, filter );
-            for (final VectorData vd : vectorData)
-            {
-                vd.apply(layer, infArea, tps);
-            }
-
-			if ( Thread.interrupted() )
+		final CoordinateTransform[] meshTransforms = new CoordinateTransform[ meshes.size() ];
+		final ExecutorService applyService = ExecutorProvider.getExecutorService( 1 );
+		try
+		{
+			/* fit one TPS or MLS transform per mesh */
+			final ArrayList< Future< ? > > fits = new ArrayList< Future< ? > >( meshes.size() );
+			for ( int m = 0; m < meshes.size(); ++m )
 			{
-				Utils.log( "Interrupted during applying transformations to patches.  No all patches have been updated.  Re-generate mipmaps manually." );
+				final int mi = m;
+				fits.add( applyService.submit( new Callable< Void >()
+				{
+					@Override
+					public Void call() throws Exception
+					{
+						meshTransforms[ mi ] = makeLayerTransform( param, meshes.get( mi ).getVA().keySet() );
+						return null;
+					}
+				} ) );
+			}
+			for ( final Future< ? > fit : fits )
+				fit.get();
+
+			/* append it to every patch of every target layer, one task per patch */
+			final ArrayList< Future< ? > > applies = new ArrayList< Future< ? > >();
+			for ( int k = 0; k < targetLayers.size(); ++k )
+			{
+				final CoordinateTransform ct = meshTransforms[ meshOfTargetLayer.get( k ) ];
+				for ( final Patch patch : AlignmentUtils.filterPatches( targetLayers.get( k ), filter ) )
+				{
+					applies.add( applyService.submit( new Runnable()
+					{
+						@Override
+						public void run()
+						{
+							try
+							{
+								mpicbg.trakem2.align.Util.applyLayerTransformToPatch( patch, ct.copy() );
+							}
+							catch ( final Exception e )
+							{
+								/* as before: report and carry on with the other patches */
+								e.printStackTrace();
+							}
+						}
+					} ) );
+				}
 			}
 
-			IJ.showProgress( l + 1, layerRange.size() );
+			IJ.showStatus( "Applying transformation to patches ..." );
+			for ( int i = 0; i < applies.size(); ++i )
+			{
+				applies.get( i ).get();
+				IJ.showProgress( i + 1, applies.size() );
+			}
 		}
+		catch ( final InterruptedException e )
+		{
+			Utils.log( "Interrupted during applying transformations to patches.  Not all patches have been updated.  Re-generate mipmaps manually." );
+			Thread.currentThread().interrupt();
+			return;
+		}
+		finally
+		{
+			applyService.shutdownNow();
+		}
+
+		/*
+		 * Vector data stays serial and runs after the patches: objects such as
+		 * AreaTrees span layers and must not be transformed from two threads
+		 * at once.  Same layer order as before.
+		 */
+		for ( int k = 0; k < targetLayers.size(); ++k )
+		{
+			final CoordinateTransform ct = meshTransforms[ meshOfTargetLayer.get( k ) ];
+			for ( final VectorData vd : vectorData )
+				vd.apply( targetLayers.get( k ), infArea, ct );
+		}
+
+		Utils.log( "Applying transformations to " + targetLayers.size() + " layers took " + ( System.currentTimeMillis() - tApply ) + " ms" );
 
 		/* update patch mipmaps */
 		final int firstLayerIndex;
@@ -778,6 +912,23 @@ public class ElasticLayerAlignment
 		}
 
 		Utils.log( "Done." );
+	}
+
+	/**
+	 * Build the transform that is applied to a layer from its optimized
+	 * spring mesh: a thin plate spline or a moving least squares transform,
+	 * as chosen by {@link Param#useTps}.  Every layer, inside the aligned
+	 * range or propagated before or after it, must go through here so that
+	 * the whole stack uses one kind of transform.
+	 */
+	final static protected CoordinateTransform makeLayerTransform( final Param param, final Set< PointMatch > matches ) throws Exception
+	{
+		if ( param.useTps )
+			return makeTPS( matches );
+
+		final MovingLeastSquaresTransform2 mls = new MovingLeastSquaresTransform2();
+		mls.setMatches( matches );
+		return mls;
 	}
 
 	final static protected ThinPlateSplineTransform makeTPS( final Set< PointMatch > matches ) throws Exception
@@ -930,12 +1081,13 @@ public class ElasticLayerAlignment
         }
 
         /* match and filter feature correspondences */
-        int numFailures = 0;
-
         final double pointMatchScale = param.layerScale / scale;
 
         for ( int i = 0; i < layerRange.size(); ++i )
         {
+            /* count consecutive failures for this reference layer only */
+            int numFailures = 0;
+
             final ArrayList< Thread > threads = new ArrayList< Thread >( param.maxNumThreads );
 
             final int sliceA = i;
@@ -944,8 +1096,13 @@ public class ElasticLayerAlignment
 
             final String layerNameA = layerName( layerA );
 
-            for ( int j = i + 1; j < range; )
-J:            {
+            /*
+             * The label must sit on the loop itself: on the loop body,
+             * `break J` would only end the current batch of threads and the
+             * search would carry on past the gap.
+             */
+J:          for ( int j = i + 1; j < range; )
+            {
                 final int numThreads = Math.min( param.maxNumThreads, range - j );
                 final ArrayList< Triple< Integer, Integer, AbstractModel< ? > > > models =
                         new ArrayList< Triple< Integer, Integer, AbstractModel< ? > > >( numThreads );
@@ -1156,8 +1313,9 @@ J:            {
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref - firstIn >= 0 )
-			fixedLayers.add( layerRange.get( ref - firstIn ) );
+		/* layerRange is ascending, so index from the smaller end, not from firstIn */
+		if ( ref >= first && ref <= last )
+			fixedLayers.add( layerRange.get( ref - first ) );
 
 		Utils.log( layerRange.size() + "" );
 
@@ -1221,9 +1379,9 @@ J:            {
 		final List< Layer > layerRange = layerSet.getLayers( first, last );
 		final HashSet< Layer > fixedLayers = new HashSet< Layer >();
 
-		if ( ref1 - first >= 0 )
+		if ( ref1 >= first && ref1 <= last )
 			fixedLayers.add( layerRange.get( ref1 - first ) );
-		if ( ref2 - first >= 0 )
+		if ( ref2 >= first && ref2 <= last )
 			fixedLayers.add( layerRange.get( ref2 - first ) );
 
 		Utils.log( layerRange.size() + "" );

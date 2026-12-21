@@ -40,11 +40,26 @@ public final class P {
 		final int[] p = CachingThread.getOrCreateIntArray(pi.length); // new int[pi.length];
 		for (int i=0; i<p.length; ++i) {
 			final int a = (pm[i]&0xff);
-			final double K = a / 255.0;
-			final int c = (int)((pi[i]&0xff) * K + 0.5);
+			final int c = PRE[(a << 8) | (pi[i]&0xff)];
 			p[i] = (a << 24) | (c << 16) | (c << 8) | c;
 		}
 		return p;
+	}
+
+	/**
+	 * Premultiplied values: {@code PRE[(alpha << 8) | value]} is
+	 * {@code (int)(value * (alpha / 255.0) + 0.5)}, as previously computed for
+	 * every pixel in {@link #blendPre}. A table lookup gives the same values for
+	 * all 65536 pairs and avoids a floating-point division per pixel.
+	 */
+	private static final int[] PRE = new int[256 * 256];
+	static {
+		for (int a = 0; a < 256; ++a) {
+			final double K = a / 255.0;
+			for (int v = 0; v < 256; ++v) {
+				PRE[(a << 8) | v] = (int)(v * K + 0.5);
+			}
+		}
 	}
 	
 	public static final int[] blend(final byte[] r, final byte[] g, final byte[] b, final byte[] a) {
@@ -60,11 +75,11 @@ public final class P {
 		final int[] p = CachingThread.getOrCreateIntArray(r.length); // new int[r.length];
 		for (int i=0; i<p.length; ++i) {
 			final int a = (alpha[i]&0xff);
-			final double K = a / 255.0;
+			final int row = a << 8; // see PRE
 			p[i] = (a << 24)
-			       | (((int)((r[i]&0xff) * K + 0.5)) << 16)
-			       | (((int)((g[i]&0xff) * K + 0.5)) <<  8)
-			       |  ((int)((b[i]&0xff) * K + 0.5));
+			       | (PRE[row | (r[i]&0xff)] << 16)
+			       | (PRE[row | (g[i]&0xff)] <<  8)
+			       |  PRE[row | (b[i]&0xff)];
 		}
 		return p;
 	}
