@@ -3471,9 +3471,13 @@ while (it.hasNext()) {
 			}
 
 			// On successful renaming, then:
-			setChanged(false);
 			path = fxml.getAbsolutePath().replace('\\', '/');
 			project.setTitle(fxml.getName());
+			// Clear the flag only after setTitle: it calls updateInDatabase,
+			// which flags a change. Naming the project after the file it was
+			// just saved to is not an unsaved change. FSLoader.save() calls
+			// export() directly and has no later setChanged(false) to undo it.
+			setChanged(false);
 
 			// Remove the patches_dir if empty (can happen when doing a "save" on a FSLoader project if no new Patch have been created that have no path.
 			if (options.export_images) {
