@@ -1021,6 +1021,24 @@ public class Utils implements ij.plugin.PlugIn {
 				if (index < cstart.getSelectedIndex()) cstart.select(index);
 			}
 		});
+		addAllLayersButton(gd, cstart, cend);
+	}
+
+	/**
+	 * Add a button to {@code gd} that sets a pair of layer choices to the
+	 * whole stack: the first layer in {@code first} and the last layer in
+	 * {@code last}, saving a scroll to the top and to the bottom of each
+	 * menu.  Both choices must list all layers in order.  Does nothing in
+	 * headless mode, where {@link GenericDialog#addButton} adds no button.
+	 */
+	static public final void addAllLayersButton(final GenericDialog gd, final Choice first, final Choice last) {
+		gd.addButton("Select all layers", new ActionListener() {
+			@Override
+			public void actionPerformed(final ActionEvent ae) {
+				first.select(0);
+				last.select(last.getItemCount() - 1);
+			}
+		});
 	}
 
 	static public final void addLayerChoice(final String label, final Layer selected, final GenericDialog gd) {

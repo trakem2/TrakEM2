@@ -144,6 +144,10 @@ final public class AlignLayersTask
 		gd.addChoice( "first :", layerTitles, layerTitles[ sel ] );
 		gd.addChoice( "reference :", noneAndLayerTitles, layerTitles[ sel ] );
 		gd.addChoice( "last :", layerTitles, layerTitles[ sel ] );
+		{
+			final Vector<?> choices = gd.getChoices();
+			Utils.addAllLayersButton( gd, (Choice) choices.get( choices.size() - 3 ), (Choice) choices.get( choices.size() - 1 ) );
+		}
 		gd.addStringField("Use only images whose title matches:", "", 30);
 		gd.addCheckbox("Use visible images only", true);
 		gd.addCheckbox( "propagate transform to first layer", propagateTransformBefore );

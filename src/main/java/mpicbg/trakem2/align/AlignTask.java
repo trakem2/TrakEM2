@@ -24,6 +24,7 @@
  */
 package mpicbg.trakem2.align;
 
+import java.awt.Choice;
 import java.awt.Color;
 import java.awt.Rectangle;
 import java.awt.geom.AffineTransform;
@@ -35,6 +36,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Vector;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -982,6 +984,10 @@ A:		for ( final Layer layer : layers )
 		final int sel = l.getParent().indexOf(l);
 		gd1.addChoice( "first :", layerTitles, layerTitles[ sel ] );
 		gd1.addChoice( "last :", layerTitles, layerTitles[ sel ] );
+		{
+			final Vector<?> choices = gd1.getChoices();
+			Utils.addAllLayersButton( gd1, (Choice) choices.get( choices.size() - 2 ), (Choice) choices.get( choices.size() - 1 ) );
+		}
 
 		gd1.addMessage( "Miscellaneous:" );
 		gd1.addCheckbox( "tiles are roughly in place", tilesAreInPlace );

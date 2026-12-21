@@ -33,6 +33,7 @@ import ini.trakem2.persistence.Loader;
 import ini.trakem2.tree.LayerTree;
 import ini.trakem2.tree.ProjectTree;
 import ini.trakem2.tree.TemplateTree;
+import ini.trakem2.utils.CachingThread;
 import ini.trakem2.utils.IJError;
 import ini.trakem2.utils.ProjectToolbar;
 import ini.trakem2.utils.RedPhone;
@@ -211,6 +212,9 @@ public class ControlWindow {
 			}
 			Utils.destroy(instance);
 			Loader.destroyPreloader(instance);
+			// Arrays kept for reuse by CachingThreads are only softly reachable, but the
+			// JVM keeps soft references for a long time while memory is plentiful.
+			CachingThread.releaseAll();
 			instance.command_listener.destroy();
 			instance.command_listener = null;
 			if (null != instance.red_phone) instance.red_phone.quit();
