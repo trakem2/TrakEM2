@@ -31,13 +31,11 @@ import ini.trakem2.display.Display;
 import ini.trakem2.display.Displayable;
 import ini.trakem2.display.Layer;
 import ini.trakem2.display.Patch;
-import ini.trakem2.persistence.Loader;
 import ini.trakem2.utils.Bureaucrat;
 import ini.trakem2.utils.IJError;
 import ini.trakem2.utils.Utils;
 import ini.trakem2.utils.Worker;
 
-import java.awt.Image;
 import java.awt.Rectangle;
 import java.awt.geom.AffineTransform;
 import java.util.ArrayList;
@@ -407,74 +405,42 @@ public class StitchingTEM {
 
 		ImagePlus imp = null;
 		ImageProcessor ip = null;
-		final Loader loader =  p.getProject().getLoader();
-		// check if using mipmaps and if there is a file for it. If there isn't, most likely this method is being called in an import sequence as grid procedure.
-		if (loader.isMipMapsRegenerationEnabled() && loader.checkMipMapFileExists(p, scale))
-		{
+		// A branch here used the mipmap file when FSLoader.checkMipMapFileExists found one (2007).
+		// That check never found any file after the mipmap folder layout changed (2009), except for
+		// mipmap folders given as URLs, which it assumes exist. Since 2010 the branch rendered the
+		// full-resolution image anyway (createTransformedImage), only to convert it to 8-bit with the
+		// display range and downscale it with getScaledInstance. Removed, so that fixing
+		// checkMipMapFileExists does not switch stitching to it: all projects now take this path,
+		// which all but those with URL mipmap folders have taken since 2009.
 
-			// Read the transform image from the patch (this way we avoid the JPEG artifacts)
-			final Patch.PatchImage pai = p.createTransformedImage();
-			pai.target.setMinAndMax( p.getMin(), p.getMax() );
+		final Patch.PatchImage pai = p.createTransformedImage();
+		pai.target.setMinAndMax( p.getMin(), p.getMax() );
 
-			Image image = pai.target.createImage(); //p.getProject().getLoader().fetchImage(p, scale);
+		ip = pai.target;
+		imp = new ImagePlus("", ip);
 
-			// check that dimensions are correct. If anything, they'll be larger
-			//Utils.log2("patch w,h " + p.getWidth() + ", " + p.getHeight() + " fetched image w,h: " + image.getWidth(null) + ", " + image.getHeight(null));
-			if (Math.abs(p.getWidth() * scale - image.getWidth(null)) > 0.001 || Math.abs(p.getHeight() * scale - image.getHeight(null)) > 0.001) {
-				image = image.getScaledInstance((int)(p.getWidth() * scale), (int)(p.getHeight() * scale), Image.SCALE_AREA_AVERAGING); // slow but good quality. Makes an RGB image, but it doesn't matter.
-				//Utils.log2("   resizing, now image w,h: " + image.getWidth(null) + ", " + image.getHeight(null));
+
+		// compare and adjust
+		if (!ignore_patch_transform && p.getAffineTransform().getType() != AffineTransform.TYPE_TRANSLATION) { // if it's not only a translation:
+			final Rectangle b = p.getBoundingBox();
+			ip = ip.resize(b.width, b.height);
+			//Utils.log2("resizing stripe for patch: " + p);
+			// the above is only meant to correct for improperly acquired images at the microscope, the scale only.
+		}
+		// cut
+		if (null != roi) {
+			final Rectangle rb = roi.getBounds();
+			if (ip.getWidth() != rb.width || ip.getHeight() != rb.height) {
+				ip.setRoi(roi);
+				ip = ip.crop();
 			}
-			try {
-				imp = new ImagePlus("s", image);
-				ip = imp.getProcessor();
-				//imp.show();
-			} catch (final Exception e) {
-				IJError.print(e);
-			}
-			// cut
-			if (null != roi) {
-				// scale ROI!
-				Rectangle rb = roi.getBounds();
-				final Roi roi2 = new Roi((int)(rb.x * scale), (int)(rb.y * scale), (int)(rb.width * scale), (int)(rb.height * scale));
-				rb = roi2.getBounds();
-				if (ip.getWidth() != rb.width || ip.getHeight() != rb.height) {
-					ip.setRoi(roi2);
-					ip = ip.crop();
-				}
-			}
-			//Utils.log2("scale: " + scale + "  ip w,h: " + ip.getWidth() + ", " + ip.getHeight());
-		} else {
-
-
-			final Patch.PatchImage pai = p.createTransformedImage();
-			pai.target.setMinAndMax( p.getMin(), p.getMax() );
-
-			ip = pai.target;
-			imp = new ImagePlus("", ip);
-
-
-			// compare and adjust
-			if (!ignore_patch_transform && p.getAffineTransform().getType() != AffineTransform.TYPE_TRANSLATION) { // if it's not only a translation:
-				final Rectangle b = p.getBoundingBox();
-				ip = ip.resize(b.width, b.height);
-				//Utils.log2("resizing stripe for patch: " + p);
-				// the above is only meant to correct for improperly acquired images at the microscope, the scale only.
-			}
-			// cut
-			if (null != roi) {
-				final Rectangle rb = roi.getBounds();
-				if (ip.getWidth() != rb.width || ip.getHeight() != rb.height) {
-					ip.setRoi(roi);
-					ip = ip.crop();
-				}
-			}
-			// scale
-			if (scale < 1) {
-				p.getProject().getLoader().releaseToFit((long)(ip.getWidth() * ip.getHeight() * 4 * 1.2)); // floats have 4 bytes, plus some java peripherals correction factor
-				ip = ip.convertToFloat();
-				ip.setPixels(ImageFilter.computeGaussianFastMirror(new FloatArray2D((float[])ip.getPixels(), ip.getWidth(), ip.getHeight()), Math.sqrt(0.25 / scale / scale - 0.25)).data); // scaling with area averaging is the same as a gaussian of sigma 0.5/scale and then resize with nearest neightbor So this line does the gaussian, and line below does the neares-neighbor scaling
-				ip = ip.resize((int)(ip.getWidth() * scale)); // scale maintaining aspect ratio
-			}
+		}
+		// scale
+		if (scale < 1) {
+			p.getProject().getLoader().releaseToFit((long)(ip.getWidth() * ip.getHeight() * 4 * 1.2)); // floats have 4 bytes, plus some java peripherals correction factor
+			ip = ip.convertToFloat();
+			ip.setPixels(ImageFilter.computeGaussianFastMirror(new FloatArray2D((float[])ip.getPixels(), ip.getWidth(), ip.getHeight()), Math.sqrt(0.25 / scale / scale - 0.25)).data); // scaling with area averaging is the same as a gaussian of sigma 0.5/scale and then resize with nearest neightbor So this line does the gaussian, and line below does the neares-neighbor scaling
+			ip = ip.resize((int)(ip.getWidth() * scale)); // scale maintaining aspect ratio
 		}
 
 		//Utils.log2("makeStripe: w,h " + ip.getWidth() + ", " + ip.getHeight());

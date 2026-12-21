@@ -2340,8 +2340,9 @@ public final class FSLoader extends Loader {
 		if (null == dir_mipmaps) return false;
 		final int level = getMipMapLevel(magnification, maxDim(p));
 		if (isURL(dir_mipmaps)) return true; // just assume that it does
-		if (new File(dir_mipmaps + level + "/" + new File(getAbsolutePath(p)).getName() + "." + p.getId() + mExt).exists()) return true;
-		return false;
+		// Was dir_mipmaps + level + "/" + name + "." + id + mExt, a layout no longer written: never found.
+		final String path = getMipMapPath(p, level);
+		return null != path && new File(path).exists();
 	}
 
 	final Set<Patch> cannot_regenerate = Collections.synchronizedSet(new HashSet<Patch>());
