@@ -21,7 +21,6 @@
  */
 package mpicbg.trakem2.align.concurrent;
 
-import ij.process.FloatProcessor;
 import ini.trakem2.display.Layer;
 import ini.trakem2.display.Patch;
 import ini.trakem2.utils.Filter;
@@ -29,6 +28,7 @@ import java.awt.Rectangle;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.Callable;
 
@@ -38,11 +38,8 @@ import mpicbg.models.ErrorStatistic;
 import mpicbg.models.InvertibleCoordinateTransform;
 import mpicbg.models.Point;
 import mpicbg.models.PointMatch;
-import mpicbg.trakem2.align.AlignmentUtils;
 import mpicbg.trakem2.align.ElasticLayerAlignment;
 import mpicbg.trakem2.align.Util;
-import mpicbg.trakem2.transform.ExportBestFlatImage;
-import mpicbg.trakem2.util.Pair;
 import mpicbg.trakem2.util.Triple;
 
 /**
@@ -84,6 +81,10 @@ public class BlockMatchPairCallable implements
     private final Collection<? extends Point> v1, v2;
     private final Rectangle box;
     private final Triple<Integer, Integer, AbstractModel<?>> pair;
+    /** shared prepared layer images; null to render and prepare in {@link #call()} */
+    private final transient BlockMatchingImageCache imageCache;
+    /** threads for the block search inside this pair; 1 when pairs run in parallel */
+    private final int numThreads;
 
 
     public BlockMatchPairCallable(final Triple<Integer, Integer, AbstractModel<?>> pair,
@@ -96,6 +97,31 @@ public class BlockMatchPairCallable implements
                                   final Collection< ? extends Point > sourcePoints2,
                                   final Rectangle box)
     {
+        this(pair, layerRange, layer1Fixed, layer2Fixed, filter, param, sourcePoints1, sourcePoints2, box,
+                null, Runtime.getRuntime().availableProcessors());
+    }
+
+    /**
+     * @param imageCache prepared layer images shared between pairs; this pair
+     *     calls {@link BlockMatchingImageCache#release(int)} for both of its
+     *     layers when done.  Null renders and prepares both layers here.
+     * @param numThreads threads for the block search within this pair; pass 1
+     *     when many pairs run in parallel, to avoid nested thread pools
+     */
+    public BlockMatchPairCallable(final Triple<Integer, Integer, AbstractModel<?>> pair,
+                                  final List<Layer> layerRange,
+                                  final boolean layer1Fixed,
+                                  final boolean layer2Fixed,
+                                  final Filter<Patch> filter,
+                                  final ElasticLayerAlignment.Param param,
+                                  final Collection< ? extends Point > sourcePoints1,
+                                  final Collection< ? extends Point > sourcePoints2,
+                                  final Rectangle box,
+                                  final BlockMatchingImageCache imageCache,
+                                  final int numThreads)
+    {
+        this.imageCache = imageCache;
+        this.numThreads = numThreads;
         this.pair = pair;
         layer1 = layerRange.get(pair.a);
         layer2 = layerRange.get(pair.b);
@@ -111,19 +137,38 @@ public class BlockMatchPairCallable implements
     @Override
     public BlockMatchResults call() throws Exception
     {
+        try
+        {
+            return match();
+        }
+        finally
+        {
+            if ( imageCache != null )
+            {
+                imageCache.release( pair.a );
+                imageCache.release( pair.b );
+            }
+        }
+    }
+
+    private BlockMatchResults match() throws Exception
+    {
         final ArrayList< PointMatch > pm12 = new ArrayList< PointMatch >();
         final ArrayList< PointMatch > pm21 = new ArrayList< PointMatch >();
 
-        System.out.println("BMC rev 0: " + pair.a + " " + pair.b);
+        /*
+         * Each layer's images are rendered and prepared once and shared by all
+         * its pairs (see BlockMatchingImageCache).  Preparing is exactly what
+         * BlockMatching.matchByMaximalPMCC did internally for every call, so
+         * the matches are the same as before.
+         */
+        final BlockMatchingImageCache.Prepared im1 = imageCache == null
+                ? BlockMatchingImageCache.prepare( layer1, filter, box, param.layerScale )
+                : imageCache.get( pair.a );
+        final BlockMatchingImageCache.Prepared im2 = imageCache == null
+                ? BlockMatchingImageCache.prepare( layer2, filter, box, param.layerScale )
+                : imageCache.get( pair.b );
 
-        final Pair< FloatProcessor, FloatProcessor > pair1 = makeFlatImage( layer1, AlignmentUtils.filterPatches( layer1, filter ), box, param.layerScale );
-        final Pair< FloatProcessor, FloatProcessor > pair2 = makeFlatImage( layer2, AlignmentUtils.filterPatches( layer2, filter ), box, param.layerScale );
-        
-        final FloatProcessor ip1 = pair1.a;
-        final FloatProcessor ip1Mask = pair1.b;
-        final FloatProcessor ip2 = pair2.a;
-        final FloatProcessor ip2Mask = pair2.b;
-        
         final AbstractModel< ? > localSmoothnessFilterModel =
                 Util.createModel(param.localModelIndex);
 
@@ -139,11 +184,10 @@ public class BlockMatchPairCallable implements
         {
 
 
-            BlockMatching.matchByMaximalPMCC(
-                    ip1,
-                    ip2,
-                    ip1Mask,
-                    ip2Mask,
+            BlockMatching.matchByMaximalPMCCFromPrepared(
+                    im1.source,
+                    im2.target,
+                    im2.targetMask,
                     1.0,
                     ((InvertibleCoordinateTransform) pair.c).createInverse(),
                     blockRadius,
@@ -155,7 +199,8 @@ public class BlockMatchPairCallable implements
                     param.maxCurvatureR,
                     v1,
                     pm12,
-                    new ErrorStatistic(1));
+                    new ErrorStatistic(1),
+                    numThreads);
 
             if ( Thread.interrupted() )
             {
@@ -164,19 +209,18 @@ public class BlockMatchPairCallable implements
 
             if ( param.useLocalSmoothnessFilter )
             {
-                localSmoothnessFilterModel.localSmoothnessFilter( pm12, pm12, localRegionSigma,
+                localSmoothnessFilter( localSmoothnessFilterModel, pm12, localRegionSigma,
                         maxLocalEpsilon, param.maxLocalTrust );
             }
         }
 
         if (!layer2Fixed)
         {
-            BlockMatching.matchByMaximalPMCC(
-                    ip2,
-                    ip1,
-                    ip2Mask,
-                    ip1Mask,
-                    1.0f,
+            BlockMatching.matchByMaximalPMCCFromPrepared(
+                    im2.source,
+                    im1.target,
+                    im1.targetMask,
+                    1.0,
                     pair.c,
                     blockRadius,
                     blockRadius,
@@ -187,7 +231,8 @@ public class BlockMatchPairCallable implements
                     param.maxCurvatureR,
                     v2,
                     pm21,
-                    new ErrorStatistic( 1 ) );
+                    new ErrorStatistic( 1 ),
+                    numThreads );
 
             if ( Thread.interrupted() )
             {
@@ -196,7 +241,7 @@ public class BlockMatchPairCallable implements
 
             if ( param.useLocalSmoothnessFilter )
             {
-                localSmoothnessFilterModel.localSmoothnessFilter( pm21, pm21, localRegionSigma, maxLocalEpsilon, param.maxLocalTrust );
+                localSmoothnessFilter( localSmoothnessFilterModel, pm21, localRegionSigma, maxLocalEpsilon, param.maxLocalTrust );
             }
         }
 
@@ -207,29 +252,48 @@ public class BlockMatchPairCallable implements
     }
     
     /**
-     *     	
-     * Use different methods depending on the dimensions of the target image and the availability of mipmaps.
-     * The goal is to obtain the best possible image.
-     * 
-     * The alpha channel is returned with values between [0..1]
-     * 
-     * 
-     * @param layer
-     * @param patches
-     * @param box
-     * @param scale
-     * @return
+     * Run {@link AbstractModel#localSmoothnessFilter} on {@code matches} without
+     * touching the shared mesh vertices, and keep the matches that pass.
+     *
+     * <p>The source point of every match is a {@link mpicbg.models.Vertex} of a
+     * spring mesh, and the same vertex is the source point in every pair that
+     * involves that layer (i,i+1), (i,i+2), (i-1,i), ...  Those pairs are
+     * block-matched in parallel.  The filter writes world coordinates into the
+     * source points ({@code PointMatch.apply}) and reads them back to measure
+     * residuals, so on the shared vertices one pair could read coordinates
+     * another pair had just written, and which matches were rejected changed
+     * from run to run.</p>
+     *
+     * <p>Here the filter runs on matches whose source points are private
+     * copies; the target points already belong to this pair alone.  Only the
+     * decision is taken over: {@code matches} is reduced to the originals
+     * whose copies survived, so the springs built later still attach to the
+     * real mesh vertices.</p>
      */
-    private Pair< FloatProcessor, FloatProcessor > makeFlatImage( final Layer layer, final List<Patch> patches, final Rectangle box, final double scale )
-    {    	
-    	final Pair< FloatProcessor, FloatProcessor > pair = new ExportBestFlatImage( patches, box, 0, scale ).makeFlatFloatGrayImageAndAlpha();
-    	
-    	// Map alpha from 8-bit to the range [0..1]
-    	final float[] alpha = (float[]) pair.b.getPixels();
-    	for (int i=0; i<alpha.length; ++i) {
-    		alpha[i] = alpha[i] / 255f;
-    	}
-    	
-    	return pair;
+    private static void localSmoothnessFilter(
+            final AbstractModel< ? > model,
+            final List< PointMatch > matches,
+            final double sigma,
+            final double maxEpsilon,
+            final double maxTrust )
+    {
+        final ArrayList< PointMatch > copies = new ArrayList< PointMatch >( matches.size() );
+        final IdentityHashMap< PointMatch, PointMatch > originals = new IdentityHashMap< PointMatch, PointMatch >();
+        for ( final PointMatch match : matches )
+        {
+            final Point p1 = match.getP1();
+            final PointMatch copy = new PointMatch(
+                    new Point( p1.getL().clone(), p1.getW().clone() ),
+                    match.getP2(),
+                    match.getWeights() );
+            copies.add( copy );
+            originals.put( copy, match );
+        }
+
+        model.localSmoothnessFilter( copies, copies, sigma, maxEpsilon, maxTrust );
+
+        matches.clear();
+        for ( final PointMatch copy : copies )
+            matches.add( originals.get( copy ) );
     }
 }
